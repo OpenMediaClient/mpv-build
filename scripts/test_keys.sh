@@ -58,12 +58,12 @@ def run(repo, *args, expect=0, env=None):
 LIBRARIES = {"libass": ["libass"], "FFmpeg": ["libavcodec", "libavutil"], "libmpv": ["libmpv"]}
 COMPONENTS = {"libass": "libass", "FFmpeg": "ffmpeg", "libmpv": "mpv"}
 PLATFORMS = ("ios", "isimulator", "maccatalyst", "macos", "tvos", "tvsimulator")
-ASSET_BASE = "https://github.com/edde746/mpv-build/releases/download/binaries-apple"
+ASSET_BASE = "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-apple"
 # The publish run the record verbs stamp in these scenarios, and a later one.
 RUN_RELEASE = "binaries-0123456789ab"
-RUN_BASE = f"https://github.com/edde746/mpv-build/releases/download/{RUN_RELEASE}"
+RUN_BASE = f"https://github.com/PlezyOrg/mpv-build/releases/download/{RUN_RELEASE}"
 LATER_RELEASE = "binaries-ba9876543210"
-LATER_BASE = f"https://github.com/edde746/mpv-build/releases/download/{LATER_RELEASE}"
+LATER_BASE = f"https://github.com/PlezyOrg/mpv-build/releases/download/{LATER_RELEASE}"
 
 VERSIONS = {
     "formatVersion": 1,
@@ -88,7 +88,7 @@ VERSIONS = {
         "libass": {
             "kind": "git",
             "version": "0.18.3",
-            "url": "https://github.com/edde746/libass",
+            "url": "https://github.com/PlezyOrg/libass",
             "ref": "0.18.3",
             "provenance": "test fixture",
             "platforms": ["apple", "android", "linux", "windows"],
@@ -128,7 +128,7 @@ let package = Package(
 
 TARGET_TEMPLATE = '''        .binaryTarget(
             name: "{name}",
-            url: "https://github.com/edde746/mpv-build/releases/download/1.0.26/{name}.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/1.0.26/{name}.xcframework.zip",
             checksum: "{checksum}"
         ),
 '''
@@ -353,7 +353,7 @@ with tempfile.TemporaryDirectory() as tmp:
     versions = json.loads(json.dumps(VERSIONS))
     versions["components"]["libass"]["overrides"]["apple"] = {
         "version": "0.18.4",
-        "url": "https://github.com/edde746/libass-apple",
+        "url": "https://example.invalid/libass-apple",
     }
     write_versions(repo, versions)
     overridden = keys(repo)
@@ -671,7 +671,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #     group; keys are multi-component; recording is per variant with
 #     checksums; there are no frameworks and nothing to render.
 GROUP_JSON = {
-    "assetBase": "https://github.com/edde746/mpv-build/releases/download/binaries-android",
+    "assetBase": "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-android",
     "toolchain": "toolchain/android.txt",
     "driver": ["platforms/android/build.sh", "platforms/android/package.sh"],
     "artifacts": {
