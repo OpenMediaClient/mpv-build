@@ -1,5 +1,5 @@
 {
-  "assetBase": "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-android",
+  "assetBase": "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-android",
   "toolchain": "toolchain/android.txt",
   "driver": [
     "platforms/android/build.sh",

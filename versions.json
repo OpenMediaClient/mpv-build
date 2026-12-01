@@ -531,7 +531,7 @@
     "libdav1d": {
       "kind": "prebuilt",
       "version": "1.5.3-neon",
-      "url": "https://github.com/PlezyOrg/libdav1d-build/releases/download/1.5.3-neon/libdav1d-all.zip",
+      "url": "https://github.com/OpenMediaClient/libdav1d-build/releases/download/1.5.3-neon/libdav1d-all.zip",
       "provenance": "TODO(provenance): the apple driver has never hash-pinned this -all.zip (only the per-framework xcframework zips carry published checksums); hash the complete audited archive and add sha256 before the next version bump.",
       "upstream": {
         "url": "https://github.com/videolan/dav1d",

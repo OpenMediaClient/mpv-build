@@ -1,5 +1,5 @@
 {
-  "assetBase": "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-windows",
+  "assetBase": "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-windows",
   "toolchain": "toolchain/windows.txt",
   "driver": [
     "platforms/windows/build.sh",
