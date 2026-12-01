@@ -91,7 +91,7 @@ let package = Package(
 
         .binaryTarget(
             name: "Libass",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libass-093df310e95d.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libass-093df310e95d.xcframework.zip",
             checksum: "b3573eaf3e3c4c979d57cd0da79e3fd0ef18cce32eeffab0748b4993d0c88b71"
         ),
 
@@ -156,37 +156,37 @@ let package = Package(
 
         .binaryTarget(
             name: "Libavcodec",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libavcodec-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libavcodec-681aab7f78ce.xcframework.zip",
             checksum: "c14ccad124bd1d4ef8bbcfc68739938ce82c171b6ecb1166e9dcaae8375a3cdb"
         ),
         .binaryTarget(
             name: "Libavdevice",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libavdevice-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libavdevice-681aab7f78ce.xcframework.zip",
             checksum: "c02b46c871bd446cbb8d0317a6249927f56a0f25a124d0b167cf41cb768f4ab9"
         ),
         .binaryTarget(
             name: "Libavformat",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libavformat-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libavformat-681aab7f78ce.xcframework.zip",
             checksum: "ff76dccf9b5d613b7e709f18db9d2cea63224f6392362cbe046b550907a752bf"
         ),
         .binaryTarget(
             name: "Libavfilter",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libavfilter-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libavfilter-681aab7f78ce.xcframework.zip",
             checksum: "aeaebec4298c345505b377c4188f411712bb974c15465204d8509e08dc89b913"
         ),
         .binaryTarget(
             name: "Libavutil",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libavutil-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libavutil-681aab7f78ce.xcframework.zip",
             checksum: "6cfbf000ed17078b7d10671760d6793b8cc72fbb51566e8583e2663cb53cb91e"
         ),
         .binaryTarget(
             name: "Libswresample",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libswresample-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libswresample-681aab7f78ce.xcframework.zip",
             checksum: "656d7d04a1aeb9637ddbb09746015a13de5737a7f3482580101c4d1409c234d6"
         ),
         .binaryTarget(
             name: "Libswscale",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-206225df9862/Libswscale-681aab7f78ce.xcframework.zip",
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libswscale-681aab7f78ce.xcframework.zip",
             checksum: "c95006a7a85121144727a57813fd3611fac6c2552904f3dd7e42c5c4a887df9a"
         ),
 
@@ -204,8 +204,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/edde746/mpv-build/releases/download/binaries-2e83c4e4ae2f/Libmpv-c1cbe6ad5061.xcframework.zip",
-            checksum: "46b210e5b4a061cc65fee18c7b36c94be061415b70f9c8b124e6d26f83d51c96"
+            url: "https://github.com/PlezyOrg/mpv-build/releases/download/binaries-6d3bc6aace31/Libmpv-c1cbe6ad5061.xcframework.zip",
+            checksum: "315e2adf16f906001a33a8429c92f3f51ebf6f9397488fe9364524b9a90f4dfc"
         ),
         //AUTO_GENERATE_TARGETS_END//
     ]
