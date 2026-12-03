@@ -204,8 +204,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-6d3bc6aace31/Libmpv-c1cbe6ad5061.xcframework.zip",
-            checksum: "315e2adf16f906001a33a8429c92f3f51ebf6f9397488fe9364524b9a90f4dfc"
+            url: "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-1b5003d837f7/Libmpv-a6a92e1187d9.xcframework.zip",
+            checksum: "1968319fc3e31725ab382749b124a0e3bcfc3826073aba12b0c36c5a007bb01c"
         ),
         //AUTO_GENERATE_TARGETS_END//
     ]
