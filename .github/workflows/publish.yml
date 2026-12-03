@@ -830,8 +830,8 @@ jobs:
           path: ./artifacts.json
           if-no-files-found: error
 
-  manifest:
-    name: Commit manifest
+  compose-manifest:
+    name: Compose binary manifests
     # All-or-nothing composition: every group the plan job marked stale must
     # have published a manifest, and at least one group must have published
     # (all-clean runs have nothing to splice and are fully verified by the plan
@@ -843,8 +843,11 @@ jobs:
     # published, so it must run even when one of them failed.
     if: always() && !cancelled() && needs.plan.outputs.stale_groups != ''
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-26.04
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+      short_sha: ${{ steps.changes.outputs.short_sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -913,6 +916,44 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Upload combined manifests for the commit job
+        if: steps.changes.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-manifest
+          path: |
+            Package.swift
+            artifacts.json
+          if-no-files-found: error
+
+  manifest:
+    name: Commit manifest
+    needs: [plan, compose-manifest]
+    if: github.ref == 'refs/heads/main' && needs.compose-manifest.outputs.changed == 'true'
+    # The environment restricts access to the publisher app's private key to
+    # main. The app installation can publish this repository's manifests.
+    environment: binary-manifest
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Create manifest publisher token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MPV_MANIFEST_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MPV_MANIFEST_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ steps.publisher.outputs.token }}
+
+      - name: Download combined manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-manifest
+
       # No pull/rebase before this: if main moved while the binaries were
       # building, this run is superseded and its push is meant to be rejected.
       # Rebasing would land a manifest computed from an older tree on top of the
@@ -921,22 +962,20 @@ jobs:
       # Its release is then one no manifest points at, which the queued run's
       # release job deletes before it rebuilds into a release of its own.
       - name: Push binary manifest
-        if: steps.changes.outputs.changed == 'true' && github.ref == 'refs/heads/main'
         uses: EndBug/add-and-commit@v9
         with:
           default_author: github_actions
           add: |
             - Package.swift
             - artifacts.json
-          message: "chore: binaries for ${{ steps.changes.outputs.short_sha }} [skip binaries]"
+          message: "chore: binaries for ${{ needs.compose-manifest.outputs.short_sha }} [skip binaries]"
           push: "origin HEAD:${{ github.ref_name }}"
 
       # Only once the manifest has landed: a run whose push was rejected leaves
       # an orphan for the next run to delete, and its notes do not matter.
       - name: List the source commit and assets in ${{ needs.plan.outputs.release }}
-        if: steps.changes.outputs.changed == 'true' && github.ref == 'refs/heads/main'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
         run: |
           python3 scripts/keys.py release-notes \
             --release ${{ needs.plan.outputs.release }} --commit "${GITHUB_SHA}"
