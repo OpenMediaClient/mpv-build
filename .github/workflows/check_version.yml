@@ -148,6 +148,9 @@ jobs:
           import patches
 
           components = json.loads(Path('versions.json').read_text(encoding='utf-8'))['components']
+          groups = subprocess.check_output(
+              [sys.executable, 'scripts/keys.py', 'groups', '--published'], text=True
+          ).split()
           report = ['', 'Patch series on the proposed releases (`scripts/patches.py apply`):', '']
           with tempfile.TemporaryDirectory() as work:
               for component, tag in json.loads(Path('/tmp/FOUND.json').read_text(encoding='utf-8')).items():
@@ -157,6 +160,8 @@ jobs:
                       check=True,
                   )
                   for group in components[component]['platforms']:
+                      if group not in groups:
+                          continue
                       if patches.has_own_pin(component, group):
                           report.append(f'* {component} {group}: has a pin of its own, which stays')
                           continue
@@ -198,137 +203,3 @@ jobs:
           title: "bump pins: ${{ steps.bump.outputs.summary }}"
           body-path: /tmp/REPORT.md
           commit-message: "chore: bump pins to ${{ steps.bump.outputs.summary }}"
-
-  check-deps:
-    # The prebuilt dependency pins track third-party release tags of their build
-    # repositories rather than upstream's own tags, so they are checked against
-    # those repositories. Each row names every versions.json component that one
-    # repository's release produces: libass-build ships its dependencies at
-    # the same tag, which is why they move together.
-    permissions:
-      contents: write
-      pull-requests: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - repository: "mpvkit/libass-build"
-            branch: libass-build
-            components: "libunibreak libfribidi libharfbuzz"
-          - repository: "mpvkit/moltenvk-build"
-            branch: moltenvk-build
-            components: "vulkan"
-          - repository: "mpvkit/libplacebo-build"
-            branch: libplacebo-build
-            components: "libplacebo"
-          - repository: "mpvkit/libshaderc-build"
-            branch: libshaderc-build
-            components: "libshaderc"
-          - repository: "mpvkit/libdovi-build"
-            branch: libdovi-build
-            components: "libdovi"
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve the latest release tag
-        id: latest
-        run: |
-          # GitHub runs this with `bash -e {0}`: no pipefail, so a failed
-          # ls-remote would be masked by `tail` and resolve to an empty tag --
-          # and an empty tag must never reach the pin rewrite below.
-          set -o pipefail
-          latest="$(git ls-remote --tags --refs https://github.com/${{ matrix.repository }} \
-            | sed 's#.*refs/tags/##' | grep -Ev '\^\{\}$' | sort -V | tail -n1)"
-          echo "latest tag: ${latest}"
-          echo "tag=${latest}" >> "$GITHUB_OUTPUT"
-
-      - name: Update versions.json pins
-        id: bump
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          def parsed(tag):
-              """The tag's numbers, or None when it carries none to compare."""
-              numbers = re.findall(r'\d+', tag)
-              return tuple(int(number) for number in numbers) or None
-
-          def accept(current, latest):
-              """True when the resolved tag may replace the pin.
-
-              An empty resolution is a failed lookup, not a version: accepting
-              it would rewrite every component to `""` behind a green run. And
-              a tag that only re-spells the same release (a `v` prefix coming
-              or going) must not churn the pins, so an equal parsed version
-              stays put. Only a strictly newer tag moves a pin.
-              """
-              if not latest:
-                  return False
-              current_numbers, latest_numbers = parsed(current), parsed(latest)
-              if current_numbers is None or latest_numbers is None:
-                  return latest != current
-              return latest_numbers > current_numbers
-
-          latest = os.environ['LATEST_TAG'].strip()
-          wanted = os.environ['COMPONENTS'].split()
-          path = Path('versions.json')
-          document = json.loads(path.read_text(encoding='utf-8'))
-          components = document['components']
-
-          changed = []
-          moved = []
-          for component in wanted:
-              current = components[component]['version']
-              if not accept(current, latest):
-                  print(f'{component}: keeping {current}, resolved tag is {latest!r}')
-                  continue
-              components[component]['version'] = latest
-              moved.append(component)
-              changed.append(f'{component}: {current} -> {latest}')
-
-          outputs = Path(os.environ['GITHUB_OUTPUT'])
-          if not changed:
-              print(f'every pin already at {latest}')
-              outputs.open('a').write('changed=false\n')
-              raise SystemExit(0)
-          # The PR text names the components whose pin moved, not the whole
-          # matrix row: a component already at the tag is not an update.
-          outputs.open('a').write(f'changed=true\nchanged_components={" ".join(moved)}\n')
-          changed_path = Path('/tmp/BUMPED.txt')
-          changed_path.write_text('\n'.join(changed) + '\n', encoding='utf-8')
-          print(changed_path.read_text(), end='')
-
-          # As with the upstream job, only the version fields move here: the
-          # url, ref, commit, provenance and upstream fields must be re-derived
-          # and audited per versions.json's refreshContract before the pins are
-          # usable. No sort_keys, for the same reason as the upstream job: a
-          # sorted dump reformats the whole file.
-          path.write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8')
-          PY
-        env:
-          LATEST_TAG: ${{ steps.latest.outputs.tag }}
-          COMPONENTS: ${{ matrix.components }}
-
-      - name: Create Pull Request
-        if: steps.bump.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v6
-        with:
-          add-paths: |
-            ./versions.json
-          branch: "create-pull-request/${{ matrix.branch }}"
-          delete-branch: true
-          title: "${{ matrix.repository }} release ${{ steps.latest.outputs.tag }}"
-          body: |
-            https://github.com/${{ matrix.repository }}/releases/tag/${{ steps.latest.outputs.tag }}
-
-            Updated `versions.json` components: `${{ steps.bump.outputs.changed_components }}`.
-
-            Per `versions.json`'s `refreshContract`, audit the release before merging: the
-            `url`, `sha256`, `ref`, `commit`, `provenance` and `upstream` fields must be re-derived
-            from the new tag and verified, `python3 scripts/licenses.py apple` must regenerate
-            `Sources/_MPVKit/licenses`, and a full CI run must prove the patch series still applies.
-          commit-message: "chore: bump ${{ steps.bump.outputs.changed_components }} to ${{ steps.latest.outputs.tag }}"

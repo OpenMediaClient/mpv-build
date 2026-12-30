@@ -2,7 +2,7 @@ name: Release
 
 # A release is a label on a commit, nothing more. The binaries a tag ships were
 # already published by "Publish binaries" and are pinned by content-addressed
-# URL in Package.swift, so this workflow builds nothing and uploads nothing.
+# URL in artifacts.json, so this workflow builds nothing and uploads nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -26,10 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Refuse to tag a commit whose Package.swift does not match the binaries
-      # published for it: the tag would ship URLs nobody can resolve.
       - name: Verify binaries match this commit
-        run: python3 scripts/keys.py verify --platform-group apple
+        run: |
+          groups="$(python3 scripts/keys.py groups --published)"
+          test -n "$groups"
+          for group in $groups; do
+            python3 scripts/keys.py verify --platform-group "$group"
+          done
 
       - name: Collect release metadata
         id: version
@@ -40,8 +43,12 @@ jobs:
           import json
           import os
           import re
+          import sys
           import textwrap
           from pathlib import Path
+
+          sys.path.insert(0, 'scripts')
+          from patches import component_pins
 
           def normalize_version(version_string):
             # The release a pin past one (v0.42.0-219-g37d7b139a) is counted from.
@@ -50,12 +57,11 @@ jobs:
 
           file_path = Path('versions.json')
           components = json.loads(file_path.read_text(encoding='utf-8'))['components']
-          # Pins live in versions.json; the Swift driver reads them from there
-          # too, so nothing in this workflow parses Swift source.
           mpv_version = components['mpv']['version']
           ffmpeg_version = components['ffmpeg']['version']
-          libplacebo_version = components['libplacebo']['version']
-          vulkan_version = components['vulkan']['version']
+          placebo_versions = ', '.join(
+              f"{group} v{component_pins('libplacebo', group)['version']}" for group in ('android', 'linux')
+          )
 
           release_version = os.environ.get('REQUESTED_RELEASE_VERSION') or normalize_version(mpv_version)
           print(f'mpv version: {mpv_version}')
@@ -69,10 +75,9 @@ jobs:
           Path('/tmp/RELEASE_NOTE.txt').write_text(textwrap.dedent(f'''
           * mpv version: {mpv_version} ([source](https://github.com/mpv-player/mpv/tree/{components['mpv']['ref']}))
           * ffmpeg version: {ffmpeg_version} ([changelog](https://github.com/FFmpeg/FFmpeg/blob/{ffmpeg_version}/Changelog))
-          * placebo version: v{libplacebo_version}
-          * MoltenVK version: v{vulkan_version}
+          * libplacebo versions: {placebo_versions}
 
-          Package.swift pins its binaries by URL and checksum from the per-run `binaries-<commit>` prereleases that built them. This tag carries no assets of its own.
+          artifacts.json pins its binaries by URL and checksum from the per-run `binaries-<commit>` prereleases that built them. This tag carries no assets of its own.
           ''').strip() + '\n', encoding='utf-8')
           PY
 

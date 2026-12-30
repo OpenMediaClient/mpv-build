@@ -4,9 +4,7 @@
 #
 # Most scenarios run against a synthetic repository, so the assertions can be
 # exact (which key moved, which asset was renamed, which check failed) without
-# a 14-minute build. The real-tree scenarios run only when the unified layout
-# (versions.json, toolchain/apple.txt) is present, so the real pins and patch
-# series stay covered.
+# a 14-minute build. Check real pins and patch series for each published group.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -274,25 +272,28 @@ def apple_libraries(repo):
     return manifest_of(repo)["platforms"]["apple"]["libraries"]
 
 
-# 1. The real repository: the real pins, patch series and toolchain, once the
-#    unified layout has landed.
-if (root / "versions.json").is_file() and (root / "toolchain" / "apple.txt").is_file():
-    real = keys(root)
-    check(sorted(real) == ["FFmpeg", "libass", "libfreetype", "libmpv", "openssl"], f"real repo keys: {sorted(real)}")
+# 1. Real publication groups and keys.
+# Only group.json platforms participate in CI. Legacy Apple pins remain readable.
+published = run(root, "groups", "--published").stdout.split()
+check(published == sorted(path.parent.name for path in (root / "platforms").glob("*/group.json")),
+      "published groups must match the platform definitions")
+check("apple" not in published and "apple" in run(root, "groups").stdout.split(),
+      "Apple must stay out of publication without losing access to historical manifests")
+
+for group in published:
+    args = ("--platform-group", group)
+    real = keys(root, *args)
+    spec = json.loads((root / "platforms" / group / "group.json").read_text())
+    check(set(real) == set(spec["artifacts"]), f"{group}: keys must cover every artifact")
     check(
-        all(
-            len(value) == 12 and all(c in "0123456789abcdef" for c in value)
-            for value in real.values()
-        ),
-        f"real repo keys are not 12 hex chars: {real}",
+        all(len(value) == 12 and all(c in "0123456789abcdef" for c in value) for value in real.values()),
+        f"{group}: real repo keys are not 12 hex chars: {real}",
     )
-    check(keys(root) == real, "keys must be reproducible for the same tree")
-    inputs = run(root, "keys", "--show-inputs").stdout
-    check("schema=2" in inputs, "key inputs carry the schema")
-    check("component=mpv" in inputs, "libmpv's pins come from the canonical mpv component")
-    print(f"real repo: {json.dumps(real, sort_keys=True)}")
-else:
-    print("real repo: skipped (versions.json / toolchain/apple.txt not landed yet)")
+    check(keys(root, *args) == real, f"{group}: keys must be reproducible for the same tree")
+    inputs = run(root, "keys", *args, "--show-inputs").stdout
+    check("schema=2" in inputs, f"{group}: key inputs carry the schema")
+    check("component=mpv" in inputs, f"{group}: libmpv's pins come from the canonical mpv component")
+    print(f"{group}: {json.dumps(real, sort_keys=True)}")
 
 # The source compiled into libmpv is part of its key, independently of mpv's own pin.
 with tempfile.TemporaryDirectory() as tmp:

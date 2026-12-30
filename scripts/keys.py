@@ -1340,12 +1340,9 @@ def cmd_keys(args, root: Path, group: Group) -> int:
 
 
 def cmd_groups(args, root: Path, group: Group | None) -> int:
-    """Print every group's name, space-separated.
-
-    The workflow matrices and the plan job consume this instead of keeping
-    their own copies of the list.
-    """
-    print(" ".join(sorted(GROUPS)))
+    """CI publishes the group.json platforms. Keep legacy groups available locally."""
+    names = (name for name, spec in GROUPS.items() if not args.published or spec.artifacts is not None)
+    print(" ".join(sorted(names)))
     return 0
 
 
@@ -1699,6 +1696,9 @@ def main(argv: list[str]) -> int:
     # No --platform-group: this verb is what enumerates the groups.
     groups = subparsers.add_parser(
         "groups", help="print every platform group's name, space-separated"
+    )
+    groups.add_argument(
+        "--published", action="store_true", help="only list group.json platforms built by CI"
     )
     groups.set_defaults(func=cmd_groups)
 

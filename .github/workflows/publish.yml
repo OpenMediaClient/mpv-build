@@ -25,12 +25,9 @@ name: Publish binaries
 # uploads to the run's release and contributes only its own
 # `platforms.<group>` section of artifacts.json; one final job splices
 # the sections together and commits the manifest. The plan job's group list
-# comes from `scripts/keys.py groups` (which discovers platforms/*/group.json),
-# and the recording step is one matrix job shared by every group.json group --
-# only apple, whose build is defined in the Swift driver, has a job of its own.
-# Those two are not derived from the group list: the matrix row names the group
-# and the uploaded-artifact prefix its build job uploads, and the build job
-# itself is per platform, so a new group is a group.json, its build job, and a
+# comes from `scripts/keys.py groups --published`, which discovers
+# platforms/*/group.json. The legacy Apple manifest stays frozen.
+# A new group needs a group.json, its own build job and a matching
 # row in the record matrix below. The android build lives in android.yml,
 # which ci.yml runs for pull requests too.
 #
@@ -61,66 +58,17 @@ jobs:
     if: ${{ !contains(github.event.head_commit.message, '[skip binaries]') }}
     permissions:
       contents: read
-    # The harnesses need only bash, python3 and cc (plus libass's host
-    # dependencies for one of them, and Xcode for the apple merge test), but
-    # not a Linux cc:
-    # test_avf_timebase_servo.c uses M_PI under -std=c11, which glibc hides in
-    # strict ISO mode (gcc 13 on ubuntu-24.04: "'M_PI' undeclared"), while
-    # Apple libc exposes it. Keep them on the compiler they are written for.
-    runs-on: macos-26
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Test AO PCM lookahead
-        run: ./scripts/test_ao_pcm_lookahead.sh
-
-      - name: Test AO probe refusal
-        run: ./scripts/test_ao_probe_refusal.sh
-
-      - name: Test spatial audio output
-        run: bash ./scripts/test_ao_spatial.sh
-
-      - name: Test spatial audio bridge
-        run: bash ./scripts/test_spatial_feed.sh
-
-      - name: Test build process output capture
-        run: bash ./scripts/test_build_process.sh
-
-      - name: Test AVFoundation timebase servo
-        run: ./scripts/test_avf_timebase_servo.sh
-
-      - name: Test AVFoundation PiP frame-space OSD
-        run: ./scripts/test_avf_pip_frame_space_osd.sh
-
-      - name: Test AVFoundation OSD layer geometry under host zoom
-        run: ./scripts/test_avf_osd_layer_geometry.sh
-
-      - name: Test AVFoundation subtitle wait policy
-        run: ./scripts/test_avf_osd_ahead.sh
-
-      - name: Test AVFoundation OSD canvas damage
-        run: ./scripts/test_avf_osd_damage.sh
-
-      - name: Test AVFoundation OSD blend kernel
-        run: ./scripts/test_avf_osd_blend.sh
-
-      - name: Test AVFoundation overlay colour
-        run: ./scripts/test_avf_osd_color.sh
-
-      - name: Test AVFoundation Dolby Vision profile 5 RPU selection
-        run: ./scripts/test_avf_dovi_profile5_rpu.sh
-
-      - name: Test AVFoundation host-mode clock rules
-        run: ./scripts/test_avf_host_present.sh
-
-      - name: Test AVFoundation media-time stamp rule
-        run: ./scripts/test_avf_media_stamp.sh
-
-      - name: Test AVFoundation queue lead
-        run: ./scripts/test_avf_queue_lead.sh
-
-      - name: Test AVFoundation user shader output size
-        run: ./scripts/test_avf_shader_target.sh
+      - name: Install host dependencies for FFmpeg and libass tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev libxml2-dev openssl \
+            autoconf automake libtool nasm libass-dev libfontconfig-dev libfreetype-dev \
+            libfribidi-dev libharfbuzz-dev libunibreak-dev fonts-dejavu-core fonts-liberation
 
       - name: Test MediaCodec timing cadence
         run: bash ./scripts/test_mediacodec_timing.sh
@@ -230,9 +178,6 @@ jobs:
       - name: Test FFmpeg log lines reaching the instance that logged them
         run: bash ./scripts/test_av_log_routing.sh
 
-      - name: Test the pixel ids of libass bitmaps
-        run: bash ./scripts/test_ass_pixel_ids.sh
-
       - name: Test the codec profile the demuxers publish at load
         run: bash ./scripts/test_demux_codec_profile.sh
 
@@ -251,25 +196,8 @@ jobs:
       - name: Test HTTP connection reuse across seeks
         run: bash ./scripts/test_http_persistent.sh
 
-      - name: Prepare host libraries for the HLS, DASH and TLS tests
-        run: |
-          brew install pkgconf openssl@3
-          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-          pc="$(brew --prefix openssl@3)/lib/pkgconfig"
-          if ! pkg-config --exists libxml-2.0; then
-            brew install libxml2
-            pc="$(brew --prefix libxml2)/lib/pkgconfig:$pc"
-          fi
-          echo "PKG_CONFIG_PATH=$pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-
       - name: Test HLS and DASH recovery
         run: bash ./scripts/test_hls_persistent.sh
-
-      - name: Test VideoToolbox rotation
-        run: bash ./scripts/test_vt_rotate.sh
-
-      - name: Test VideoToolbox Dolby Vision
-        run: bash ./scripts/test_videotoolbox_dovi.sh
 
       - name: Test the certificate identity a numeric TLS host is checked against
         run: bash ./scripts/test_tls_numeric_host.sh
@@ -287,9 +215,6 @@ jobs:
 
       # The one harness that builds a dependency: the libass series' layout
       # cache is only observable through ass_render_frame itself.
-      - name: Install libass host dependencies
-        run: brew install autoconf automake libtool pkgconf freetype fribidi harfbuzz libunibreak
-
       - name: Test libass series harnesses
         run: bash ./scripts/test_libass_series.sh
 
@@ -305,9 +230,6 @@ jobs:
       - name: Test debug symbols
         run: bash ./scripts/test_symbols.sh
 
-      - name: Test apple XCFramework merge reproducibility
-        run: ./scripts/test_apple_merge.sh
-
   plan:
     name: Plan
     needs: tests
@@ -315,15 +237,12 @@ jobs:
       contents: read
     runs-on: ubuntu-26.04
     outputs:
-      # The stale libraries of the apple group, comma-separated: the `libs=`
-      # argument the apple build legs need.
-      stale_apple: ${{ steps.stale.outputs.stale_apple }}
       # The stale artifacts of the android group with both delimiters
       # (`,libmpv-android,mpv-android,`): the tarball legs run only for the
       # first; the AAR is stale whenever the group is, since its key covers
       # the tarballs' key.
       stale_android: ${{ steps.stale.outputs.stale_android }}
-      # The stale groups with both delimiters (`,apple,android,`), so a gate is
+      # The stale groups with both delimiters (`,android,linux,`), so a gate is
       # an exact `contains(..., ',<group>,')` test rather than a substring
       # guess. Empty when every group is already published, which is what skips
       # the build, publish and manifest jobs.
@@ -349,7 +268,8 @@ jobs:
         run: |
           # The group list and the per-group platform variants are discovered,
           # not restated here: keys.py reads them out of platforms/*/group.json.
-          groups="$(python3 scripts/keys.py groups)"
+          groups="$(python3 scripts/keys.py groups --published)"
+          test -n "$groups"
           echo "groups=${groups}" >> "$GITHUB_STEP_SUMMARY"
 
           stale_groups=""
@@ -365,15 +285,12 @@ jobs:
               # pinnable and no later job would notice.
               python3 scripts/keys.py verify --platform-group "${group}"
             fi
-            if [ "${group}" = "apple" ]; then
-              echo "stale_apple=${stale}" >> "$GITHUB_OUTPUT"
-            fi
             if [ "${group}" = "android" ]; then
               echo "stale_android=,${stale}," >> "$GITHUB_OUTPUT"
             fi
           done
           # Both delimiters, so `contains(..., ',<group>,')` is an exact test:
-          # a bare trailing group (`...,apple`) would otherwise not match.
+          # a bare trailing group (`...,linux`) would otherwise not match.
           # Empty when nothing is stale, which is what skips the later jobs.
           if [ -n "${stale_groups}" ]; then
             echo "stale_groups=${stale_groups}," >> "$GITHUB_OUTPUT"
@@ -413,169 +330,6 @@ jobs:
         run: |
           python3 scripts/keys.py open-release \
             --release ${{ needs.plan.outputs.release }} --commit "${GITHUB_SHA}"
-
-  build-apple:
-    name: Build apple ${{ matrix.name }}
-    needs: plan
-    if: contains(needs.plan.outputs.stale_groups, ',apple,')
-    permissions:
-      contents: read
-    runs-on: macos-26
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos
-            platforms: macos
-            platform_type: macos
-          - name: maccatalyst
-            platforms: maccatalyst
-            platform_type: maccatalyst
-          - name: iphoneos
-            platforms: ios-device
-            platform_type: ios
-          - name: iphonesimulator
-            platforms: ios-simulator
-            platform_type: isimulator
-          - name: tvos
-            platforms: tvos-device
-            platform_type: tvos
-          - name: tvsimulator
-            platforms: tvos-simulator
-            platform_type: tvsimulator
-    steps:
-      - uses: actions/checkout@v4
-
-      # rustup is named rather than assumed: macos-26 images have changed how
-      # they ship it (rustup-init's ~/.cargo/bin until 20261013, Homebrew's
-      # keg from 20261021), and an image may drop it.
-      - name: Install dependencies
-        run: |
-          brew install autoconf automake libtool ninja rustup
-          python -m pip install meson==1.4.2
-
-      # Only the stale libraries are compiled; the rest are restored from their
-      # published per-platform zips. No version= argument: the URLs the build
-      # script would spell from it are replaced by the manifest's
-      # content-addressed ones in the publish job.
-      - name: Install the pinned Rust toolchain
-        run: |
-          rust_version="$(sed -n 's/^rust=//p' toolchain/apple.txt)"
-          test -n "$rust_version"
-          # What build_spatial.py runs, named instead of left to a profile:
-          # rustc and cargo, and rust-std for every target spatialTarget()
-          # returns (only the slices with spatial audio build Rust).
-          rustup toolchain install "$rust_version" --profile minimal --no-self-update \
-            --component rustc,cargo,rust-std \
-            --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-tvos,aarch64-apple-tvos-sim
-          # build_spatial.py resolves the toolchain's rustc through rustup, so
-          # no proxy has to be on the driver's PATH.
-          rustup which --toolchain "$rust_version" rustc
-          rustup which --toolchain "$rust_version" cargo
-
-      - name: Build GPL version (${{ matrix.name }})
-        run: |
-          make build use-prebuilt libs=${{ needs.plan.outputs.stale_apple }} platform=${{ matrix.platforms }}
-
-      # Each spatial slice: the prelinked core's exports, a link with libdovi's
-      # Rust runtime force-loaded, and an Objective-C consumer through the
-      # packaged mpv.pc. Slices without spatial audio are skipped. Only a leg
-      # that compiled libmpv has the patched source and packaged mpv.pc this
-      # needs; a libmpv restored from its published zips was checked when it
-      # was built. stale_apple has no delimiters, so add them for an exact test.
-      - name: Check spatial slices and combined archive links (${{ matrix.platform_type }})
-        if: contains(format(',{0},', needs.plan.outputs.stale_apple), ',libmpv,')
-        shell: bash
-        run: |
-          mpv_version="$(python3 scripts/apple_sources.py pins | python3 -c 'import json, sys; print(json.load(sys.stdin)["mpv"]["version"])')"
-          bash scripts/test_spatial_archives.sh "dist/libmpv-$mpv_version" "${{ matrix.platform_type }}"
-
-      - name: Name per-platform binaries by content (${{ matrix.platform_type }})
-        run: |
-          python3 scripts/keys.py record-platform \
-            --platform-group apple \
-            --platform ${{ matrix.platform_type }} \
-            --release-dir dist/release
-
-      # A key names one build's bytes, so no file may carry a build's clock: a
-      # stamp would make every rebuild of a key a different binary, and a
-      # rebuild checked against its published copy (publish-assets'
-      # verify-on-skip) would fail weeks after the first build published fine.
-      - name: Check the zips for a build date (${{ matrix.name }})
-        run: bash scripts/test_build_date.sh dist/release/*.zip
-
-      - name: Upload platform build (${{ matrix.name }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-${{ matrix.name }}
-          path: |
-            ./dist/release/*.zip
-            ./dist/release/*.checksum.txt
-          if-no-files-found: error
-
-  publish-apple:
-    name: Publish apple
-    # The release job opened the run's release (on main), so it must have
-    # succeeded; elsewhere it opened nothing and succeeds all the same.
-    needs: [plan, build-apple, release]
-    permissions:
-      contents: write
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download platform builds
-        uses: actions/download-artifact@v4
-        with:
-          pattern: apple-*
-          path: ./dist/partials
-
-      - name: Merge platform XCFrameworks
-        run: python3 scripts/merge_xcframeworks.py dist/partials dist/release
-
-      - name: Check the merged XCFrameworks for a build date
-        run: bash scripts/test_build_date.sh dist/release/*.zip
-
-      - name: Name frameworks by content and record them
-        run: |
-          python3 scripts/keys.py record-frameworks --platform-group apple \
-            --release-dir dist/release --release ${{ needs.plan.outputs.release }}
-
-      - name: Render Package.swift from the manifest
-        run: python3 scripts/keys.py render --platform-group apple
-
-      - name: Verify manifest matches this commit
-        run: python3 scripts/keys.py verify --platform-group apple
-
-      # Pinned by release and archive checksum, since it gates publish-assets.
-      - name: Install XcodeGen 2.46.0
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
-            https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
-          echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" \
-            | shasum -a 256 -c -
-          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-
-      - name: Link Objective-C-only SwiftPM consumers on iOS and tvOS
-        run: bash scripts/test_spatial_swiftpm.sh dist/release
-
-      - name: Upload this run's binaries to ${{ needs.plan.outputs.release }}
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/keys.py publish-assets --platform-group apple \
-            --release ${{ needs.plan.outputs.release }}
-
-      - name: Upload manifest for the commit job
-        uses: actions/upload-artifact@v4
-        with:
-          name: manifest-apple
-          path: |
-            ./artifacts.json
-            ./Package.swift
-          if-no-files-found: error
 
   build-android:
     name: Build android
@@ -625,8 +379,8 @@ jobs:
             | python3 -c 'import json, sys; print(json.load(sys.stdin)["libmpv-linux"])')"
           KEY="${KEY}" ARCH=${{ matrix.arch }} bash platforms/linux/container-build.sh
 
-      # A key names one build's bytes, so no file may carry a build's clock
-      # (see build-apple). Naming the symbols zip also fails the leg when
+      # A key names one build's bytes, so no file may carry a build's clock.
+      # Naming the symbols zip also fails the leg when
       # packaging did not write it.
       - name: Check the tarball and symbols for a build date (${{ matrix.arch }})
         run: |
@@ -747,8 +501,8 @@ jobs:
       - name: Package dev zip and symbols (${{ matrix.arch }})
         run: bash platforms/windows/package.sh ${{ matrix.arch }}
 
-      # A key names one build's bytes, so no file may carry a build's clock
-      # (see build-apple). The scan reaches back to 2020: a restored build tree
+      # A key names one build's bytes, so no file may carry a build's clock.
+      # The scan reaches back to 2020: a restored build tree
       # keeps the stamps of the runs that compiled each package, weeks before
       # this one.
       - name: Check the zips for a build date (${{ matrix.arch }})
@@ -775,7 +529,7 @@ jobs:
     name: Publish ${{ matrix.group }}
     # One recipe for every group.json group. The only per-group inputs are data:
     # the group name and its artifact glob, both of which come from the group's
-    # own group.json (via `keys.py groups`/`variants`) rather than being
+    # own group.json (via `keys.py groups --published`/`variants`) rather than being
     # restated here.
     needs: [plan, release, build-android, build-linux, build-windows]
     # always(): a group with nothing stale has a *skipped* build job, and a
@@ -895,7 +649,7 @@ jobs:
     # job). The gate reads the plan's stale list and the downloaded manifests
     # rather than restating per-group job names, so a group added to
     # platforms/*/group.json cannot be silently skipped.
-    needs: [plan, publish-apple, publish]
+    needs: [plan, publish]
     # always(): this gate is what proves a group that was stale actually
     # published, so it must run even when one of them failed.
     if: always() && !cancelled() && needs.plan.outputs.stale_groups != ''
@@ -918,16 +672,18 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          import sys
           from pathlib import Path
 
-          # ",apple,android," -> ["apple", "android"]
+          # ",android,linux," -> ["android", "linux"]
           stale = [g for g in os.environ['STALE_GROUPS'].strip(',').split(',') if g]
           present = {p.name[len('manifest-'):] for p in Path('dist/manifests').glob('manifest-*')}
           missing = [group for group in stale if group not in present]
           if missing:
               print(f'FAIL: {", ".join(missing)} was stale but published no manifest')
               raise SystemExit(1)
+          unexpected = present - set(stale)
+          if unexpected:
+              raise SystemExit(f'Unexpected manifests: {", ".join(sorted(unexpected))}')
           print(f'every stale group published: {", ".join(stale)}')
           PY
         env:
@@ -942,7 +698,6 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
-          import shutil
           from pathlib import Path
 
           manifest_path = Path('artifacts.json')
@@ -956,9 +711,6 @@ jobs:
             data = json.loads((partial / 'artifacts.json').read_text(encoding='utf-8'))
             manifest['platforms'][group] = data['platforms'][group]
             print(f'spliced platforms.{group}')
-            if group == 'apple':
-              # Package.swift is rendered from the apple section alone.
-              shutil.copy2(partial / 'Package.swift', 'Package.swift')
 
           manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
           PY
@@ -967,20 +719,18 @@ jobs:
         id: changes
         run: |
           echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          if [ -n "$(git status --porcelain -- Package.swift artifacts.json)" ]; then
+          if [ -n "$(git status --porcelain -- artifacts.json)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload combined manifests for the commit job
+      - name: Upload combined manifest for the commit job
         if: steps.changes.outputs.changed == 'true' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: binary-manifest
-          path: |
-            Package.swift
-            artifacts.json
+          path: artifacts.json
           if-no-files-found: error
 
   manifest:
@@ -1022,9 +772,7 @@ jobs:
         uses: EndBug/add-and-commit@v9
         with:
           default_author: github_actions
-          add: |
-            - Package.swift
-            - artifacts.json
+          add: artifacts.json
           message: "chore: binaries for ${{ needs.compose-manifest.outputs.short_sha }} [skip binaries]"
           push: "origin HEAD:${{ github.ref_name }}"
 

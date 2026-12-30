@@ -84,7 +84,7 @@ jobs:
 
           # The group list is discovered from platforms/*/group.json by keys.py,
           # not restated here, so a new group cannot be silently unchecked.
-          GROUPS = subprocess.run([sys.executable, 'scripts/keys.py', 'groups'],
+          GROUPS = subprocess.run([sys.executable, 'scripts/keys.py', 'groups', '--published'],
                                   capture_output=True, text=True, check=True).stdout.split()
           if not GROUPS:
               raise SystemExit('keys.py groups reported no platform groups')
@@ -137,11 +137,6 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_vd_hwdec_fallback.sh', str(dest)], check=True)
               if component == 'mpv' and group in ('linux', 'windows'):
                 subprocess.run(['bash', 'scripts/test_audio_dts_core_fallback.sh', str(dest)], check=True)
-              if component == 'mpv' and group == 'apple':
-                subprocess.run(['bash', 'scripts/test_ass_pixel_ids.sh', str(dest)], check=True)
-                # The player's half of the passthrough fallback: plain C, no
-                # Apple frameworks.
-                subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)
               if component == 'mpv' and group == 'android':
                 subprocess.run(['bash', 'scripts/test_audiotrack_timing.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_audiotrack_truehd.sh', str(dest)], check=True)
@@ -185,11 +180,8 @@ jobs:
                 # patched mpv and FFmpeg headers of both android trees.
                 subprocess.run(['bash', 'scripts/test_android_glue.sh', str(dest),
                                 str(work / 'ffmpeg-android')], check=True)
-              if component == 'ffmpeg' and group == 'apple':
-                # Plain C against a VideoToolbox stand-in.
-                subprocess.run(['bash', 'scripts/test_videotoolbox_dovi.sh', str(dest)], check=True)
-                subprocess.run(['bash', 'scripts/test_ffmpeg_deny.sh', str(dest)], check=True)
               if component == 'ffmpeg' and group == 'android':
+                subprocess.run(['bash', 'scripts/test_ffmpeg_deny.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_input.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_eos.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_flush.sh', str(dest)], check=True)
@@ -208,33 +200,10 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_tls_numeric_host.sh', str(dest)], check=True)
 
           if checked == 0:
-            raise SystemExit('no (component, group) series resolved; expected at least mpv/apple')
+            raise SystemExit('no (component, group) series resolved; expected at least mpv/android')
           print(f'checked {checked} series')
           shutil.rmtree(work, ignore_errors=True)
           PY
-
-  apple-licences:
-    name: Apple licence texts
-    # Sources/_MPVKit/licenses, which every app linking MPVKit embeds, must be
-    # what scripts/licenses.py apple collects from the sources versions.json
-    # pins: a pin or rule that moves a text fails here until they are
-    # regenerated and committed.
-    permissions:
-      contents: read
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v4
-
-      # rust-std's text comes from this toolchain's share/doc/rust, which is the
-      # same on every host; its cargo resolves libdovi's crates.
-      - name: Install the pinned Rust toolchain
-        run: |
-          rust_version="$(sed -n 's/^rust=//p' toolchain/apple.txt)"
-          test -n "$rust_version"
-          rustup toolchain install "$rust_version" --profile minimal --no-self-update
-
-      - name: Check the Apple licence texts
-        run: python3 scripts/licenses.py apple --check
 
   android-plan:
     name: Android plan
@@ -271,105 +240,3 @@ jobs:
     with:
       natives: ${{ needs.android-plan.outputs.natives == 'true' }}
       device-tests: true
-
-  spatial:
-    name: Spatial audio
-    # The harnesses compile Objective-C and Swift against Apple's frameworks.
-    permissions:
-      contents: read
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Test spatial audio output
-        run: bash scripts/test_ao_spatial.sh
-
-      - name: Test spatial audio bridge
-        run: bash scripts/test_spatial_feed.sh
-
-      # A real AVPlayer in a process that never services the main queue.
-      - name: Test AVFoundation passthrough fallback
-        run: bash scripts/test_ao_avfoundation_fallback.sh
-
-      # A real, muted AVSampleBufferAudioRenderer; nothing waits for a clock.
-      - name: Test AVFoundation PCM clock
-        run: bash scripts/test_ao_avfoundation_pcm_clock.sh
-
-      # A real RemoteIO unit (Mac Catalyst) whose channel layout query fails.
-      - name: Test AudioUnit without a channel layout
-        run: bash scripts/test_ao_audiounit_no_layout.sh
-
-      # Real CoreVideo buffers and CoreMedia format descriptions.
-      - name: Test static HDR10 metadata
-        run: bash scripts/test_avf_hdr10_static.sh
-
-      - name: Test the state of the subtitle layer
-        run: bash scripts/test_avf_osd_state.sh
-
-      # Real CoreVideo buffers.
-      - name: Test subtitles in picture in picture frames
-        run: bash scripts/test_avf_pip_composite.sh
-
-      # Real CoreVideo buffers through a VideoToolbox rotation session.
-      - name: Test hardware frame rotation
-        run: bash scripts/test_vt_rotate.sh
-
-      # The Swift side exactly as libmpv's tvOS slice compiles it, against the
-      # pinned SpatialAudioBridge; only the Rust core is left to publish.
-      - name: Compile the spatial bridge for tvOS
-        run: |
-          python3 scripts/patches.py fetch-pinned mpv apple "$RUNNER_TEMP/mpv"
-          python3 scripts/build_spatial.py --bridge-only \
-            --source "$RUNNER_TEMP/spatial-audio-bridge" --output "$RUNNER_TEMP/spatial" \
-            --mpv "$RUNNER_TEMP/mpv" --target arm64-apple-tvos14.0 \
-            --sdk "$(xcrun --sdk appletvos --show-sdk-path)"
-
-  build:
-    name: Demo apps
-    # The demo builds are expensive; keep them on the pushes they always ran
-    # on, and off the version-bump PRs the patches job exists for.
-    if: github.event_name != 'pull_request'
-    permissions:
-      contents: write
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      - name: Show available SDKs
-        run: xcodebuild -showsdks
-
-      - name: Build macOS
-        run: |
-          xcodebuild -resolvePackageDependencies \
-            -project Demo/Demo-macOS/Demo-macOS.xcodeproj \
-            -scheme Demo-macOS
-
-          xcodebuild -project Demo/Demo-macOS/Demo-macOS.xcodeproj \
-            -scheme Demo-macOS \
-            -configuration Release \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-      - name: Build iOS
-        run: |
-          xcodebuild -resolvePackageDependencies \
-            -project Demo/Demo-iOS/Demo-iOS.xcodeproj \
-            -scheme Demo-iOS
-
-          xcodebuild -project Demo/Demo-iOS/Demo-iOS.xcodeproj \
-            -scheme Demo-iOS \
-            -configuration Release \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-
-      - name: Build Succeeded
-        run: |
-          echo "Build completed successfully."

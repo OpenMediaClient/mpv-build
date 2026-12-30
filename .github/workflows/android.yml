@@ -76,8 +76,7 @@ jobs:
         run: bash platforms/android/package.sh --arch ${{ matrix.arch }}
 
       # A key names one build's bytes, so no file may carry a build's clock: a
-      # stamp would make every rebuild of a key a different binary (see
-      # publish.yml's build-apple).
+      # stamp would make every rebuild of a key a different binary.
       - name: Check the tarball for a build date (${{ matrix.abi }})
         run: bash scripts/test_build_date.sh dist/release/libmpv-android-${{ matrix.abi }}.tar.gz
 

@@ -24,11 +24,12 @@ Commands:
         Print the resolved series (series.common then series.<platform>) as
         pool-relative filenames, one per line.
 
-    patches.py check
+    patches.py check [--include-apple]
         Validate every component: each series entry names an existing pool
         file, every pool file is referenced by at least one series, and no
         resolved series contains the same entry twice. Exits 1 with
-        diagnostics on stderr when anything is off.
+        diagnostics on stderr when anything is off. Check group.json platform
+        declarations by default. --include-apple also checks the legacy Swift driver.
 
     patches.py apply <component> <platform> <srcdir> [--check]
         `git apply` each resolved patch in order with <srcdir> as the
@@ -388,13 +389,6 @@ def group_components():
         for spec in (data.get("artifacts") or {}).values():
             names.update(spec.get("components") or ())
         consumed[path.parent.name] = names
-    # The apple group is defined in the Swift driver rather than a group.json,
-    # so what it builds is read out of that driver's own `builds:` list: every
-    # library the group compiles, not just the ones keys.py publishes or the
-    # ones a series file happens to touch. Deriving it from `series.apple` left
-    # 16 of the 18 apple components unchecked, which is the "unread decoration"
-    # this check exists to catch.
-    consumed.setdefault("apple", set()).update(apple_driver_components())
     return consumed
 
 
@@ -457,14 +451,14 @@ def _swift_class_libraries(text):
     return libraries
 
 
-def check_platform_declarations(components, problems):
+def check_platform_declarations(components, consumed, problems):
     """Every component a group builds must declare that group in versions.json.
 
     The `platforms` arrays are the only place that records which platforms a
     component participates in; without this they are unread decoration that can
     silently disagree with the drivers.
     """
-    for group, names in sorted(group_components().items()):
+    for group, names in sorted(consumed.items()):
         for component in sorted(names):
             entry = components.get(component)
             if entry is None:
@@ -480,12 +474,21 @@ def check_platform_declarations(components, problems):
                 )
 
 
-def cmd_check():
+def cmd_check(*, include_apple=False):
     problems = []
     consumed = {group: names for group, names in group_components().items() if names}
+    if include_apple:
+        names = apple_driver_components()
+        if names:
+            consumed["apple"] = names
+        elif not APPLE_DRIVER.is_file():
+            problems.append(f"{APPLE_DRIVER}: missing Apple build driver")
+        else:
+            problems.append(f"{APPLE_DRIVER}: found no `let builds: [BaseBuild] = [...]` entries")
+
     if VERSIONS_PATH.is_file():
         components = json.loads(VERSIONS_PATH.read_text(encoding="utf-8")).get("components", {})
-        check_platform_declarations(components, problems)
+        check_platform_declarations(components, consumed, problems)
     elif consumed:
         # The declaration check is the whole reason this file is read, so a
         # tree that builds components without pinning them is broken rather
@@ -495,21 +498,6 @@ def cmd_check():
             f"{VERSIONS_PATH}: missing; it is what declares the platforms that "
             f"{', '.join(sorted(consumed))} build their components for"
         )
-
-    if Path("platforms").is_dir():
-        # The apple group's only source of truth is the Swift driver's own
-        # build list: it has no group.json. Missing or unreadable, the group
-        # appears to build nothing and every apple component goes unchecked.
-        if not APPLE_DRIVER.is_file():
-            problems.append(
-                f"{APPLE_DRIVER}: missing; the apple group's build list is what "
-                f"its components are checked against"
-            )
-        elif not apple_driver_components():
-            problems.append(
-                f"{APPLE_DRIVER}: found no `let builds: [BaseBuild] = [...]` entries; "
-                f"the apple group's components cannot be checked against it"
-            )
 
     if not PATCHES_DIR.is_dir():
         # A tree with no patches at all is valid.
@@ -613,8 +601,8 @@ def cmd_apply(component, platform, srcdir, check_only):
 def main(argv):
     if len(argv) == 3 and argv[0] == "resolve":
         return cmd_resolve(argv[1], argv[2])
-    if argv == ["check"]:
-        return cmd_check()
+    if argv in (["check"], ["check", "--include-apple"]):
+        return cmd_check(include_apple="--include-apple" in argv)
     if len(argv) == 4 and argv[0] == "fetch-pinned":
         return cmd_fetch(argv[1], argv[2], argv[3])
     if len(argv) >= 4 and argv[0] == "apply":
@@ -625,7 +613,7 @@ def main(argv):
         return cmd_apply(argv[1], argv[2], argv[3], check_only)
     fail(
         "usage: patches.py resolve <component> <platform> | "
-        "patches.py check | patches.py apply <component> <platform> <srcdir> [--check] | "
+        "patches.py check [--include-apple] | patches.py apply <component> <platform> <srcdir> [--check] | "
         "patches.py fetch-pinned <component> <platform> <srcdir>"
     )
 

@@ -569,13 +569,6 @@ for component in sorted(p.name for p in (root / "patches").iterdir() if p.is_dir
 with tempfile.TemporaryDirectory() as tmp:
     sandbox = Path(tmp)
     shutil.copytree(root / "patches", sandbox / "patches")
-    # `check` reads one file outside patches/ and platforms/: the apple group
-    # has no group.json, so its build list -- every library it compiles -- is
-    # read out of the Swift driver. Without it the apple group appears to build
-    # nothing and every apple component goes unchecked.
-    driver = Path("Sources/BuildScripts/XCFrameworkBuild/main.swift")
-    (sandbox / driver).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(root / driver, sandbox / driver)
     # `check` reads platforms/*/group.json and nothing else under platforms/.
     # The built subtrees are not inputs, they are gigabytes, and
     # platforms/android/prefix/<abi>/usr is a self-symlink, so copying them
@@ -624,27 +617,35 @@ with tempfile.TemporaryDirectory() as tmp:
 
     shutil.copy2(root / "versions.json", sandbox / "versions.json")
     versions = json.loads((sandbox / "versions.json").read_text(encoding="utf-8"))
-    versions["components"]["ffmpeg"]["platforms"] = ["apple"]
-    (sandbox / "versions.json").write_text(json.dumps(versions), encoding="utf-8")
-    result = run(sandbox, "check", expect=1)
-    check(
-        "ffmpeg" in result.stderr and "android" in result.stderr,
-        "check must fail when a built component does not declare its group",
-    )
+    # Normal validation must work with neither an Apple driver nor a readable
+    # build list. The opt-in check remains strict about both cases.
+    driver = sandbox / "Sources/BuildScripts/XCFrameworkBuild/main.swift"
+    run(sandbox, "check")
+    result = run(sandbox, "check", "--include-apple", expect=1)
+    check("missing Apple build driver" in result.stderr, "explicit check requires the driver")
+    driver.parent.mkdir(parents=True)
+    driver.write_text("// no build list here\n")
+    run(sandbox, "check")
+    result = run(sandbox, "check", "--include-apple", expect=1)
+    check("builds: [BaseBuild]" in result.stderr, "explicit check must reject an unreadable build list")
 
-    # The apple set is the driver's build list, so a component only the driver
-    # names -- not a series file, not the manifest, which holds three libraries
-    # -- is held to its declared platforms too. Deriving the set from
-    # series.apple instead left all but ffmpeg and mpv unchecked.
-    versions["components"]["ffmpeg"]["platforms"] = ["apple", "android"]
-    versions["components"]["libplacebo"]["platforms"] = ["android"]
+    # Check each published group's declaration independently. The Swift
+    # driver must never be needed to detect a missing supported platform.
+    for group in ("android", "linux", "windows"):
+        declared = versions["components"]["ffmpeg"]["platforms"]
+        versions["components"]["ffmpeg"]["platforms"] = [name for name in declared if name != group]
+        (sandbox / "versions.json").write_text(json.dumps(versions), encoding="utf-8")
+        result = run(sandbox, "check", expect=1)
+        check(f"{group} builds 'ffmpeg'" in result.stderr, f"missing {group} declaration went unchecked")
+        versions["components"]["ffmpeg"]["platforms"] = declared
+
+    driver.write_text("let builds: [BaseBuild] = [\n    BaseBuild(library: .libplacebo),\n]\n")
+    libplacebo = versions["components"]["libplacebo"]
+    libplacebo["platforms"] = [name for name in libplacebo["platforms"] if name != "apple"]
     (sandbox / "versions.json").write_text(json.dumps(versions), encoding="utf-8")
-    result = run(sandbox, "check", expect=1)
-    check(
-        "apple builds 'libplacebo'" in result.stderr,
-        "check must hold every component the apple driver builds to its declared "
-        f"platforms; got: {result.stderr.strip()}",
-    )
+    run(sandbox, "check")
+    result = run(sandbox, "check", "--include-apple", expect=1)
+    check("apple builds 'libplacebo'" in result.stderr, "explicit check must validate driver declarations")
 
     # And the inputs it reads are required, not optional: a tree that builds
     # components without pinning them has to say so instead of checking
@@ -658,17 +659,6 @@ with tempfile.TemporaryDirectory() as tmp:
         f"got: {result.stderr.strip()}",
     )
 
-    # A driver whose build list cannot be read is the same hole in a different
-    # shape: a reformatted `let builds:` line would empty the apple set and
-    # retire the check silently, so that has to be a problem of its own.
-    driver_copy = (sandbox / driver).read_text(encoding="utf-8")
-    (sandbox / driver).write_text("// reformatted: no build list here\n", encoding="utf-8")
-    result = run(sandbox, "check", expect=1)
-    check(
-        "builds: [BaseBuild]" in result.stderr,
-        f"check must refuse a driver whose build list it cannot read; got: {result.stderr.strip()}",
-    )
-    (sandbox / driver).write_text(driver_copy, encoding="utf-8")
 print("the repository's own patch tree passes check")
 
 if failures:

@@ -14,7 +14,7 @@ trap 'rm -rf "$workdir"' EXIT
 
 if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
-    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg apple "$source_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg android "$source_dir")
 fi
 source_dir="$(cd "$source_dir" && pwd)"
 

@@ -10,8 +10,8 @@
 # however many threads render it. Pass an already-patched
 # libass tree for offline use; otherwise
 # fetch and patch the pinned source in a temporary directory. Needs the host's
-# freetype, fribidi, harfbuzz and libunibreak via pkg-config, autotools, and a
-# system font.
+# freetype, fribidi, harfbuzz and libunibreak via pkg-config, Autotools and a
+# system font provider (Fontconfig on Linux).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_dir="${1:-}"
@@ -59,28 +59,33 @@ for platform in linux windows; do
     fi
 done
 
+# Exercise the same configure.ac and Makefiles as the Android and Linux builds.
+source_dir="$(cd "$source_dir" && pwd)"
+font_provider=--disable-fontconfig
+link=()
+case "$(uname -s)" in
+    Linux) font_provider=--enable-fontconfig; link=(-lfontconfig) ;;
+    Darwin) link=(-liconv -framework CoreText -framework CoreFoundation) ;;
+esac
+
 build="$workdir/build"
 mkdir -p "$build"
 (
     cd "$source_dir"
-    [[ -f configure ]] || ./autogen.sh >/dev/null 2>&1
+    [[ -f configure ]] || ./autogen.sh
     cd "$build"
     "$source_dir/configure" --disable-shared --enable-static --with-pic \
-        --disable-require-system-font-provider --disable-fontconfig --enable-pthreads \
+        "$font_provider" --enable-libunibreak --enable-pthreads \
         >"$build/configure.log" 2>&1 \
         || { cat "$build/configure.log" >&2; exit 1; }
     make -j"$(getconf _NPROCESSORS_ONLN)" >"$build/make.log" 2>&1 \
         || { tail -40 "$build/make.log" >&2; exit 1; }
 )
 
-link=()
-case "$(uname -s)" in
-    Darwin) link=(-liconv -framework CoreText -framework CoreFoundation) ;;
-esac
 for harness in test_libass_change_detection test_libass_shape_cache \
         test_libass_event_index test_libass_key_padding test_libass_clipped_layers \
         test_libass_tag_numbers test_libass_thread_order; do
-    cc -O1 -std=c11 -Wall -Wextra -Werror -I"$source_dir" \
+    cc -O1 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I"$source_dir" \
         -o "$workdir/$harness" "$root/scripts/$harness.c" \
         "$build/libass/.libs/libass.a" \
         $(pkg-config --libs freetype2 fribidi harfbuzz libunibreak) \
