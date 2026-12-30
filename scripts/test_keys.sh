@@ -789,7 +789,13 @@ with tempfile.TemporaryDirectory() as tmp:
 # Restore a self-built thin archive in isolation, including an interrupted
 # extraction, a poisoned download and a valid ZIP with missing inputs.
 with tempfile.TemporaryDirectory() as tmp:
-    repo = make_repo(tmp)
+    # Exercise a symlinked temporary directory even on Linux. macOS can
+    # expose /private/var through /var while getcwd returns the physical path.
+    checkout = Path(tmp) / "checkout"
+    checkout.mkdir()
+    alias = Path(tmp) / "alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    repo = make_repo(alias)
     publish(repo)
     manifest = manifest_of(repo)
     entry = manifest["platforms"]["apple"]["libraries"]["openssl"]
@@ -824,7 +830,9 @@ with tempfile.TemporaryDirectory() as tmp:
     target = repo / "dist/openssl/ios/thin/arm64"
     lib = target / "lib/libssl.a"
     check(lib.read_bytes() == b"value=/path/to/workdir", "thin library installed")
-    check((target / "lib/pkgconfig/openssl.pc").read_text() == "value=" + str(repo / "dist"), "pkg-config relocated")
+    expected = "value=" + str((repo / "dist").resolve(strict=True))
+    actual = (target / "lib/pkgconfig/openssl.pc").read_text()
+    check(actual == expected, f"pkg-config relocated: expected {expected!r}, got {actual!r}")
     lib.write_bytes(b"damaged")
     restore()
     check(lib.read_bytes() == b"value=/path/to/workdir", "altered extracted files are not reused")
