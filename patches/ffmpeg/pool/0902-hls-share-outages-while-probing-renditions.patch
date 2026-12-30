@@ -1,0 +1,269 @@
+avformat/hls: bound startup and share an outage across rendition probes
+
+Before the first media response a playlist cannot establish availability.
+Check a bounded prefix and retry the original position once without backoff
+when a later segment opens. Share each newly exhausted budget, even if a
+slower rendition has not yet reached the previous failure.
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -60,6 +60,10 @@
+  * them was waited for. */
+ #define MAX_REFUSED_SEGMENTS 3
+ 
++/* Without a known-good segment, allow a short leading gap, but never
++ * walk a whole VOD looking for recovery. Includes the initial request. */
++#define MAX_STARTUP_SEGMENTS 8
++
+ #define MAX_FIELD_LEN 64
+ #define MAX_CHARACTERISTICS_LEN 512
+ 
+@@ -118,6 +122,9 @@
+     int input_read_done;
+     AVIOContext *input_next;
+     int input_next_requested;
++    /* One successful, unconsumed VOD probe for this rendition. */
++    AVIOContext *probe_input;
++    struct segment *probe_segment;
+     AVFormatContext *parent;
+     int index;
+     AVFormatContext *ctx;
+@@ -147,6 +154,7 @@
+     int no_retries;  /* a wait for the server ran out since the last segment */
+     int nb_refused;  /* segments in a row that the server refused since then */
+     int gave_up;     /* the server stays away, no further segment is asked for */
++    int64_t resume_retries_at; /* latest shared outage; earlier reads only replay a prefix */
+     int64_t opened_seq_no; /* the segment that opened last, -1 for none */
+     int64_t cur_seq_no;
+     int64_t last_seq_no;
+@@ -305,6 +313,7 @@
+         ff_format_io_close(c->ctx, &pls->input);
+         pls->input_read_done = 0;
+         ff_format_io_close(c->ctx, &pls->input_next);
++        ff_format_io_close(c->ctx, &pls->probe_input);
+         pls->input_next_requested = 0;
+         if (pls->ctx) {
+             pls->ctx->pb = NULL;
+@@ -358,6 +367,7 @@
+ 
+     pls->is_id3_timestamped = -1;
+     pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
++    pls->resume_retries_at = -1;
+     pls->opened_seq_no = -1;
+ 
+     dynarray_add(&c->playlists, &c->n_playlists, pls);
+@@ -1488,11 +1498,25 @@
+     return 0;
+ }
+ 
++static int same_resource(const struct segment *x, const struct segment *y)
++{
++    return x->url_offset == y->url_offset && x->size == y->size && !strcmp(x->url, y->url);
++}
++
+ static int open_input(HLSContext *c, struct playlist *pls, struct segment *seg, AVIOContext **in)
+ {
+     AVDictionary *opts = NULL;
+     int ret;
+     int is_http = 0;
++
++    if (pls->probe_input && pls->probe_segment == seg &&
++        (in == &pls->input || in == &pls->input_next)) {
++        ff_format_io_close(pls->parent, in);
++        *in = pls->probe_input;
++        pls->probe_input = NULL;
++        c->server_failed = 0;
++        return 0;
++    }
+ 
+     if (c->http_persistent)
+         av_dict_set(&opts, "multiple_requests", "1", 0);
+@@ -1758,17 +1782,49 @@
+     return ret;
+ }
+ 
+-/* Whether the server still answers for a playlist it refused segments of: the one
+- * that opened last opens again, or, if none has, the one halfway through the
+- * rest. */
++/* Renditions can read the same segment while probing the master. Only
++ * couple requests for the same resource and range at the same index. */
++static int same_segment(struct playlist *a, struct playlist *b, int64_t n)
++{
++    return n >= 0 && n < a->n_segments && n < b->n_segments &&
++           same_resource(a->segments[n], b->segments[n]);
++}
++
++/* A rendition may still be probing its header when another exhausts the
++ * budget for a range both will read. Remember that boundary on the reader,
++ * independent of when probing ends or the other rendition moves on. */
++static void share_refusal(HLSContext *c, struct playlist *pls)
++{
++    int64_t n = pls->cur_seq_no - pls->start_seq_no;
++
++    for (int i = 0; i < c->n_playlists; i++) {
++        struct playlist *other = c->playlists[i];
++        if (other != pls && other->finished && same_segment(pls, other, n))
++            other->resume_retries_at = FFMAX(other->resume_retries_at, other->start_seq_no + n);
++    }
++}
++
++/* Test a previously served range. If the response is also a pending read
++ * of a sibling VOD, transfer ownership instead of fetching it twice. */
+ static int server_answers(HLSContext *c, struct playlist *pls)
+ {
+-    int64_t n = pls->cur_seq_no - pls->start_seq_no;
++    int64_t n = pls->opened_seq_no - pls->start_seq_no;
+     AVIOContext *in = NULL;
+ 
+-    n = pls->opened_seq_no >= 0 ? pls->opened_seq_no - pls->start_seq_no : (n + pls->n_segments) / 2;
+     if (n < 0 || n >= pls->n_segments || open_input(c, pls, pls->segments[n], &in) < 0)
+         return 0;
++    if (c->first_packet && pls->segments[n]->key_type == KEY_NONE) {
++        for (int i = 0; i < c->n_playlists; i++) {
++            struct playlist *other = c->playlists[i];
++            if (other != pls && other->finished && !other->opened && !other->broken &&
++                !other->probe_input && same_segment(pls, other, n) &&
++                other->segments[n]->key_type == KEY_NONE) {
++                other->probe_segment = other->segments[n];
++                other->probe_input = in;
++                return 1;
++            }
++        }
++    }
+     ff_format_io_close(pls->parent, &in);
+     return 1;
+ }
+@@ -1781,6 +1837,7 @@
+     int just_opened = 0;
+     int segment_retries = 0;
+     int skipped = 0;
++    int64_t startup_seq = -1;
+     struct segment *seg;
+ 
+     if (c->http_persistent && v->input_read_done) {
+@@ -1799,11 +1856,14 @@
+     seg = current_segment(v);
+ 
+     if (!v->input || (c->http_persistent && v->input_read_done)) {
++        int had_budget;
++
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
+         if (ret)
+             return ret;
+ 
++        had_budget = !v->no_retries;
+         if (c->http_multiple == 1 && v->input_next_requested && v->input_next) {
+             FFSWAP(AVIOContext *, v->input, v->input_next);
+             v->input_next_requested = 0;
+@@ -1815,6 +1875,10 @@
+         if (ret < 0) {
+             if (ff_check_interrupt(c->interrupt_callback))
+                 return AVERROR_EXIT;
++            /* Only a newly exhausted budget advances the shared boundary.
++             * No-wait probes after it do not start another outage. */
++            if (had_budget && v->no_retries && c->server_failed && v->finished)
++                share_refusal(c, v);
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",
+                    v->cur_seq_no,
+                    v->index);
+@@ -1822,6 +1886,9 @@
+                 av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d failed too many times, skipping\n",
+                        v->cur_seq_no,
+                        v->index);
++                if (v->no_retries && c->server_failed && v->finished &&
++                    v->opened_seq_no < 0 && startup_seq < 0)
++                    startup_seq = v->cur_seq_no;
+                 v->cur_seq_no++;
+                 segment_retries = 0;
+                 /* While the header is read, a playlist that another may
+@@ -1830,6 +1897,17 @@
+                 if (v->max_skips && skipped >= v->max_skips) {
+                     v->put_off = 1;
+                     return ret;
++                }
++                /* A manifest may be cached while every media request
++                 * fails. Stop at the original position on a sustained
++                 * outage, even if later URLs fail with different codes. */
++                if (startup_seq >= 0) {
++                    if (v->cur_seq_no - startup_seq >= MAX_STARTUP_SEGMENTS || !current_segment(v)) {
++                        v->cur_seq_no = startup_seq;
++                        v->gave_up = 1;
++                        return ret;
++                    }
++                    goto restart;
+                 }
+                 /* The wait is over and the server still refuses. */
+                 if (v->no_retries && c->server_failed && v->finished &&
+@@ -1846,9 +1924,32 @@
+             }
+             goto restart;
+         }
++        if (startup_seq >= 0) {
++            /* A later success may mean the original media is back. Give
++             * the first refusal one no-retry check before skipping it. */
++            struct segment *first = v->segments[startup_seq - v->start_seq_no];
++            AVIOContext *in = NULL;
++            ret = open_input(c, v, first, &in);
++            if (ret >= 0) {
++                ff_format_io_close(v->parent, &v->input);
++                ff_format_io_close(v->parent, &v->probe_input);
++                v->probe_input = in;
++                v->probe_segment = first;
++                skipped -= v->cur_seq_no - startup_seq;
++                v->cur_seq_no = startup_seq;
++                startup_seq = -1;
++                goto restart;
++            }
++            if (ret == AVERROR_EXIT || ff_check_interrupt(c->interrupt_callback))
++                return AVERROR_EXIT;
++        }
+         segment_retries = 0;
+         v->nb_skipped = FFMAX(v->nb_skipped, skipped);
+-        v->no_retries = v->nb_refused = 0;
++        v->nb_refused = 0;
++        if (v->cur_seq_no >= v->resume_retries_at) {
++            v->no_retries = 0;
++            v->resume_retries_at = -1;
++        }
+         v->opened_seq_no = v->cur_seq_no;
+         just_opened = 1;
+         v->cur_seg_offset = 0;
+@@ -2552,6 +2653,7 @@
+             pls->input_read_done = 0;
+             ff_format_io_close(pls->parent, &pls->input_next);
+             pls->input_next = NULL;
++            ff_format_io_close(pls->parent, &pls->probe_input);
+             pls->input_next_requested = 0;
+             pls->cur_seg_offset = 0;
+             pls->cur_init_section = NULL;
+@@ -2707,6 +2809,7 @@
+             /* Start over once the others are open. */
+             av_freep(&pls->pb.pub.buffer);
+             pls->input_read_done = 0;
++            ff_format_io_close(pls->parent, &pls->probe_input);
+             pls->input_next_requested = 0;
+             pls->cur_init_section = NULL;
+             pls->cur_seg_offset = 0;
+@@ -2791,6 +2894,7 @@
+             ff_format_io_close(pls->parent, &pls->input);
+             pls->input_read_done = 0;
+             ff_format_io_close(pls->parent, &pls->input_next);
++            ff_format_io_close(pls->parent, &pls->probe_input);
+             pls->input_next_requested = 0;
+             if (pls->is_subtitle)
+                 avformat_close_input(&pls->ctx);
+@@ -3054,10 +3158,12 @@
+         ff_format_io_close(pls->parent, &pls->input);
+         pls->input_read_done = 0;
+         ff_format_io_close(pls->parent, &pls->input_next);
++        ff_format_io_close(pls->parent, &pls->probe_input);
+         pls->input_next_requested = 0;
+         av_packet_unref(pls->pkt);
+         pb->eof_reached = 0;
+         pls->no_retries = pls->nb_refused = pls->gave_up = 0;
++        pls->resume_retries_at = -1;
+         /* Clear any buffered data */
+         pb->buf_end = pb->buf_ptr = pb->buffer;
+         /* Reset the pos, to let the mpegts/mov demuxer know we've seeked. */

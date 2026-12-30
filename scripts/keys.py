@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Content-addressed binaries for the libraries this repository builds itself.
 
-Every push to main publishes the artifacts that commit needs, and the committed
-manifest on that commit points at them, so any commit can be pinned by a
-consumer and gets binaries built from exactly its sources.
+Every push to main publishes the artifacts that commit needs. Consumers pin
+the following manifest commit once all affected groups are available.
 
 The mechanism is a content key per library: the first 12 hex characters of a
 sha256 over that library's pinned sources, its patch series, the build flags,
@@ -57,9 +56,10 @@ line per field, `\\n`-terminated, in this order:
 
 The key is the first 12 hex characters of the sha256 of that text. The patch
 series for `<component>` is `patches/<component>/series.common` followed by
-`patches/<component>/series.<group>` (blank lines and `#` comments ignored,
-order authoritative, a missing series file is empty), each entry naming a file
-in `patches/<component>/pool/`.
+`patches/<component>/series.<group>`, or that group series alone where the
+group pins its own source of the component (scripts/patches.py; blank lines
+and `#` comments ignored, order authoritative, a missing series file is
+empty), each entry naming a file in `patches/<component>/pool/`.
 
 Two artifact kinds per library:
 
@@ -71,7 +71,7 @@ record-frameworks records an apple library as
 
     platforms.apple.libraries.<library> = {
       "key": <key>,
-      "prebuilt": {<platform>: {"asset": <name>, "assetBase": <base>}},
+      "prebuilt": {<platform>: {"asset": <name>, "checksum": <sha256>, "assetBase": <base>}},
       "frameworks": {<Framework>: {"asset": <name>, "checksum": <sha256>,
                                    "assetBase": <base>}}
     }
@@ -309,13 +309,16 @@ class Group:
 
 GROUPS = {
     "apple": Group(
-        self_built=("libass", "FFmpeg", "libmpv"),
+        self_built=("libfreetype", "libass", "openssl", "FFmpeg", "libmpv"),
         platforms=("ios", "isimulator", "maccatalyst", "macos", "tvos", "tvsimulator"),
         asset_base=f"{DOWNLOAD_BASE}/binaries-apple",
         driver_sources=(
+            Path("scripts/apple_sources.py"),
+            Path("scripts/patches.py"),
             Path("Sources/BuildScripts/Package.swift"),
             Path("Sources/BuildScripts/XCFrameworkBuild/base.swift"),
             Path("Sources/BuildScripts/XCFrameworkBuild/main.swift"),
+            Path("platforms/ffmpeg-deny.txt"),
             # The publish job's XCFramework merge writes the bytes of every
             # framework asset, so it keys them like the driver that compiles them.
             Path("scripts/merge_xcframeworks.py"),
@@ -486,8 +489,10 @@ def resolved_pins(versions: dict, component: str, group: str) -> dict[str, str]:
     # entry's ref or commit -- describing an unrelated tag and tree -- into the
     # key of a pin that acquires an archive: no tool reads it for an archive,
     # and a bump to the base git pin would move the archive's key for no
-    # reason.
-    if resolved_kind(versions, component, group) != "git":
+    # reason. Conversely, Git overrides don't fetch the base archive.
+    if resolved_kind(versions, component, group) == "git":
+        pins.pop("sha256", None)
+    else:
         pins.pop("commit", None)
         pins.pop("ref", None)
     for field in ("version", "url"):
@@ -508,9 +513,7 @@ def _series_entries(path: Path) -> list[str]:
 def patch_entries(root: Path, component: str, group: str) -> list[tuple[str, str]]:
     """(name, sha256) of every patch in the component's resolved series, in order."""
     directory = root / PATCHES_ROOT / component
-    names = _series_entries(directory / "series.common") + _series_entries(
-        directory / f"series.{group}"
-    )
+    names = [name for path in patches.series_files(component, group, root) for name in _series_entries(path)]
     entries = []
     for name in names:
         pool_file = directory / "pool" / name
@@ -633,6 +636,32 @@ def _package_key_inputs(root: Path, group: Group, artifact: str) -> str:
     return "\n".join(text) + "\n"
 
 
+def apple_prebuilts(versions: dict):
+    """The compile-time archives and the SwiftPM targets from those same releases."""
+    for component, entry in sorted(versions["components"].items()):
+        if "apple" not in entry["platforms"] or resolved_kind(versions, component, "apple") != "prebuilt":
+            continue
+        pin = resolved_pins(versions, component, "apple")
+        override = entry.get("overrides", {}).get("apple") or {}
+        target = override.get("swiftpm", entry.get("swiftpm")) or {}
+        name, checksum = target.get("name"), target.get("checksum", "")
+        if not CHECKSUM_RE.fullmatch(pin.get("sha256", "")):
+            raise SystemExit(f"{VERSIONS_PATH}: {component} needs an Apple archive checksum")
+        if not name or not CHECKSUM_RE.fullmatch(checksum):
+            raise SystemExit(f"{VERSIONS_PATH}: {component} needs a SwiftPM target name and checksum")
+        base = pin["url"].rsplit("/", 1)[0]
+        yield component, pin, (name, f"{base}/{name}.xcframework.zip", checksum)
+
+
+# Key the complete chain of self-built libraries. Reuse of an old binary
+# linked against a different dependency defeats a source or patch change.
+APPLE_BUILD_DEPENDENCIES = {
+    "libass": ("libfreetype",),
+    "FFmpeg": ("libass", "openssl"),
+    "libmpv": ("FFmpeg",),
+}
+
+
 def key_inputs(root: Path, group: Group, artifact: str) -> str:
     if group.artifacts is not None:
         if group.artifacts[artifact].is_package:
@@ -640,7 +669,8 @@ def key_inputs(root: Path, group: Group, artifact: str) -> str:
         return _artifact_key_inputs(root, group, artifact)
 
     component = canonical_component(artifact)
-    pins = resolved_pins(load_versions(root), component, group.name)
+    versions = load_versions(root)
+    pins = resolved_pins(versions, component, group.name)
     toolchain_path = _toolchain_file(root, group)
 
     text = [
@@ -649,11 +679,22 @@ def key_inputs(root: Path, group: Group, artifact: str) -> str:
         f"component={component}",
     ]
     text.extend(_pin_lines(pins))
+    if group.name == "apple" and artifact in APPLE_BUILD_DEPENDENCIES:
+        for dep in APPLE_BUILD_DEPENDENCIES[artifact]:
+            text.append(f"dependency-key={dep}:{library_key(root, group, dep)}")
+        # mpv and FFmpeg share the external SDKs (including libplacebo's
+        # versioned symbols). libass only uses the text libraries.
+        for dependency, pin, (name, _, checksum) in apple_prebuilts(versions):
+            if artifact == "libass" and dependency not in {"libunibreak", "libfribidi", "libharfbuzz"}:
+                continue
+            text.append(f"dependency={dependency}")
+            text.extend(_pin_lines(pin))
+            text.append(f"swiftpm={name}:{checksum}")
     if group.name == "apple" and artifact == "libmpv":
         # The Swift renderer and Rust core are folded into libmpv.a, and only
         # into it, so their build script keys libmpv rather than the group.
         text.append("component=spatialaudiobridge")
-        text.extend(_pin_lines(resolved_pins(load_versions(root), "spatialaudiobridge", group.name)))
+        text.extend(_pin_lines(resolved_pins(versions, "spatialaudiobridge", group.name)))
         text.append(f"spatial-driver={_sha256_file(root / 'scripts/build_spatial.py')}")
     text += [
         # Every build is GPL: the apple driver hardcodes --enable-gpl/-Dgpl=true
@@ -789,6 +830,8 @@ def entry_problems(entry: dict | None, key: str, library: str, group: Group) -> 
             continue
         if asset != prebuilt_asset(library, key, platform):
             problems.append(f"prebuilt {platform} asset {asset!r} does not match the key")
+        if isinstance(recorded, dict) and not CHECKSUM_RE.fullmatch(str(recorded.get("checksum", ""))):
+            problems.append(f"prebuilt {platform} needs a thin ZIP sha256")
         problems += _location_problems(f"prebuilt {platform}", recorded)
 
     frameworks = entry.get("frameworks") or {}
@@ -890,22 +933,69 @@ def swiftpm_checksum(path: Path) -> str:
     return digest
 
 
-def frameworks_in_prebuilt(zip_path: Path) -> list[str]:
-    """Framework names a library produced, read out of its thin install tree.
+# Match PlatformType.architectures and the actual names installed by each
+# Apple build. A platform ZIP has shared headers but separate libraries and
+# pkg-config files for each architecture.
+APPLE_ARCHES = {
+    "ios": ("arm64",),
+    "tvos": ("arm64", "arm64e"),
+    "isimulator": ("arm64", "x86_64"),
+    "tvsimulator": ("arm64", "x86_64"),
+    "macos": ("arm64", "x86_64"),
+    "maccatalyst": ("arm64", "x86_64"),
+}
 
-    Mirrors BaseBuild.packageRelease(): a `lib<name>.a` static library becomes
-    the `Lib<name>` framework. Reading the artifact rather than the build
-    driver keeps this correct when a library's output set changes, because
-    BuildFFMPEG.frameworks() itself derives the list from the built libraries.
-    """
-    names = set()
-    with zipfile.ZipFile(zip_path) as archive:
-        for info in archive.infolist():
-            name = Path(info.filename).name
-            if not name.endswith(".a") or not name.startswith("lib"):
-                continue
-            names.add("Lib" + name[len("lib") : -len(".a")])
-    return sorted(names)
+
+@dataclass(frozen=True)
+class ThinInputs:
+    statics: tuple[str, ...]
+    headers: tuple[str, ...]
+    pkgconfig: tuple[str, ...]
+
+
+_FFMPEG_LIBS = ("libavcodec", "libavdevice", "libavfilter", "libavformat", "libavutil", "libswresample", "libswscale")
+APPLE_THIN_INPUTS = {
+    "libfreetype": ThinInputs(("libfreetype",), ("freetype2/ft2build.h", "freetype2/freetype/freetype.h"), ("freetype2",)),
+    "libass": ThinInputs(("libass",), ("ass/ass.h", "ass/ass_types.h"), ("libass",)),
+    "openssl": ThinInputs(("libcrypto", "libssl"), ("openssl/crypto.h", "openssl/ssl.h"),
+                          ("libcrypto", "libssl", "openssl")),
+    "FFmpeg": ThinInputs(_FFMPEG_LIBS, tuple(f"{lib}/{lib[3:]}.h" for lib in _FFMPEG_LIBS), _FFMPEG_LIBS),
+    "libmpv": ThinInputs(("libmpv",), ("mpv/client.h", "mpv/render.h", "mpv/render_d3d11.h",
+                                       "mpv/render_gl.h", "mpv/stream_cb.h"), ("mpv",)),
+}
+
+
+def validate_apple_thin(archive: Path, library: str, platform: str) -> set[str]:
+    """Check the same required inputs before naming, recording and restoring a thin ZIP."""
+    spec = APPLE_THIN_INPUTS[library]
+    required = {f"include/{header}" for header in spec.headers}
+    if library == "FFmpeg":
+        # Require the pinned release's complete public install, including
+        # generated headers. Refresh after a pin change with make install-headers
+        # and (cd "$prefix/include" && find lib* -name '*.h' | LC_ALL=C sort).
+        inventory = Path(__file__).with_name("apple_ffmpeg_headers.txt")
+        required.update(f"include/{header}" for header in inventory.read_text(encoding="utf-8").splitlines())
+    for arch in APPLE_ARCHES[platform]:
+        required.update(f"lib/{platform}/thin/{arch}/lib/{name}.a" for name in spec.statics)
+        required.update(f"pkgconfig-example/{platform}/{arch}/{name}.pc" for name in spec.pkgconfig)
+    try:
+        with zipfile.ZipFile(archive) as z:
+            present = {str(Path(info.filename)) for info in z.infolist() if not info.is_dir() and info.file_size}
+    except zipfile.BadZipFile as exc:
+        raise SystemExit(f"{archive.name}: invalid thin ZIP: {exc}") from exc
+    missing = sorted(required - present)
+    if missing:
+        raise SystemExit(f"{archive.name}: missing or empty thin inputs: {', '.join(missing)}")
+    # FFmpeg discovers its framework set from the installed archives. Keep
+    # that behavior, but never infer a whole release from its first slice.
+    slices = []
+    for arch in APPLE_ARCHES[platform]:
+        prefix = f"lib/{platform}/thin/{arch}/lib/lib"
+        slices.append({"Lib" + path[len(prefix):-2] for path in present
+                       if path.startswith(prefix) and path.endswith(".a") and "/" not in path[len(prefix):]})
+    if any(names != slices[0] for names in slices[1:]):
+        raise SystemExit(f"{archive.name}: different static libraries across architectures")
+    return slices[0]
 
 
 def _record_symbols(
@@ -1017,6 +1107,7 @@ def cmd_record_platform(args, root: Path, group: Group) -> int:
         source = release / f"{library}-all.zip"
         if not source.is_file():
             continue
+        validate_apple_thin(source, library, args.platform)
         destination = release / prebuilt_asset(library, keys[library], args.platform)
         if destination.exists():
             destination.unlink()
@@ -1099,7 +1190,9 @@ def cmd_record_frameworks(args, root: Path, group: Group) -> int:
         for platform in group.platforms:
             asset = prebuilt_asset(library, key, platform)
             if (release / asset).is_file():
-                prebuilt[platform] = {"asset": asset, "assetBase": base}
+                prebuilt[platform] = {
+                    "asset": asset, "assetBase": base, "checksum": _sha256_file(release / asset),
+                }
 
         if not prebuilt:
             # Not compiled in this run: it was restored from its published
@@ -1115,9 +1208,17 @@ def cmd_record_frameworks(args, root: Path, group: Group) -> int:
                 f"{', '.join(missing)}; refusing to record a partial entry"
             )
 
-        reference = release / prebuilt[group.platforms[0]]["asset"]
+        # Validate the collected ZIPs again. A valid checksum alone cannot
+        # establish that a build leg included all of its slices.
+        outputs = {
+            platform: validate_apple_thin(release / record["asset"], library, platform)
+            for platform, record in prebuilt.items()
+        }
+        names = outputs[group.platforms[0]]
+        if any(actual != names for actual in outputs.values()):
+            raise SystemExit(f"{library}: different static libraries across platform ZIPs")
         frameworks = {}
-        for name in frameworks_in_prebuilt(reference):
+        for name in sorted(names):
             built = release / f"{name}.xcframework.zip"
             addressed = release / framework_asset(name, key)
             if built.is_file():
@@ -1131,9 +1232,6 @@ def cmd_record_frameworks(args, root: Path, group: Group) -> int:
                 "checksum": swiftpm_checksum(addressed),
                 "assetBase": base,
             }
-
-        if not frameworks:
-            raise SystemExit(f"{library}: no static libraries found in {reference.name}")
 
         section["libraries"][library] = {
             "key": key,
@@ -1178,7 +1276,7 @@ def framework_expectations(root: Path, group: Group) -> list[tuple[str, str, str
     manifest = load_manifest(root)
     section = group_section(manifest, group)
 
-    expected = []
+    expected = [target for _, _, target in apple_prebuilts(load_versions(root))]
     for library in group.self_built:
         entry = section["libraries"].get(library)
         if not entry:
@@ -1195,6 +1293,12 @@ def cmd_render(args, root: Path, group: Group) -> int:
         # uniform across groups.
         print(f"the {group.name} group renders no package manifest")
         return 0
+    # Publishing a prebuilt before the libraries linked against it makes
+    # even a syntactically valid manifest unusable. Refuse partial renders.
+    libraries = group_section(load_manifest(root), group)["libraries"]
+    for library, key in all_keys(root, group).items():
+        if entry_problems(libraries.get(library), key, library, group):
+            raise SystemExit(f"cannot render {group.package}: {library} has not been recorded for {key}")
     path = root / group.package
     text = path.read_text(encoding="utf-8")
     original = text
@@ -1268,7 +1372,7 @@ def _wanted_assets(section: dict) -> list[tuple[str, str, str]]:
 
     `base` is where the asset is served from (asset_location). Three entry
     shapes reach here: the apple group records `prebuilt` as a platform ->
-    {asset, assetBase} map (a bare asset name before per-run releases), a
+    {asset, checksum, assetBase} map (a bare asset name before per-run releases), a
     group.json group records a variant -> {asset, checksum, assetBase} map,
     and a package records its one `asset` in the entry itself. Either of the
     last two may add a variant -> {asset, checksum, assetBase} `symbols` map.

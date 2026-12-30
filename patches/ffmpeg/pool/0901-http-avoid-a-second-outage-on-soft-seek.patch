@@ -1,0 +1,52 @@
+avformat/http: respect the first retry budget on a soft seek
+
+A soft seek can already retry inside http_open_cnx. Do not start a
+second outage or ignore a refusal and its Retry-After. A stale socket or
+malformed range can still get a fresh connection when network retries are off.
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2679,23 +2679,23 @@
+             /* connection broken or stuck, need to reopen */
+             ffurl_closep(&s->hd);
+         }
+-
+-        ret = http_open_cnx(h, &options, 1, outage_start, 0);
+-        if (ret >= 0 || http_end_of_resource(s, ret)) {
+-            goto done;
+-        } else {
+-            /* fall back to normal reconnection */
+-            ffurl_closep(&s->hd);
+-            old_hd = NULL;
+-        }
+     } else {
+         /* can't soft seek; always open new connection */
+         old_hd = s->hd;
+         s->hd = NULL;
+     }
+ 
+-    if ((ret = http_open_cnx(h, &options, 1, outage_start, 0)) < 0 &&
+-        !http_end_of_resource(s, ret)) {
++    /* Allow a stale socket or malformed range to get a fresh connection.
++     * A server refusal, an interrupt or an exhausted retry loop is final. */
++    int reused = !!s->hd;
++    int reconnects = s->nb_reconnects;
++    ret = http_open_cnx(h, &options, 1, outage_start, 0);
++    if (ret < 0 && reused && s->http_code < 400 && ret != AVERROR_EXIT &&
++        reconnects == s->nb_reconnects && !http_should_reconnect(s, ret)) {
++        ffurl_closep(&s->hd);
++        ret = http_open_cnx(h, &options, 1, outage_start, 0);
++    }
++    if (ret < 0 && !http_end_of_resource(s, ret)) {
+         /* if it fails, continue on old connection if possible */
+         if (old_hd) {
+             memcpy(s->buffer, old_buf, old_buf_size);
+@@ -2717,7 +2717,6 @@
+         return ret;
+     }
+ 
+-done:
+     av_dict_free(&options);
+     ffurl_close(old_hd);
+     return off;

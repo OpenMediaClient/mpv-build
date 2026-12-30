@@ -3,6 +3,9 @@
 package com.edde746.mpv
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
@@ -88,8 +91,8 @@ class MpvPlayer private constructor(
          * still terminating. Blocks through `mpv_initialize`; throws [IllegalStateException] on the Android main
          * thread.
          *
-         * The library applies no option of its own: [configure] runs on this thread before `mpv_initialize` and
-         * sets everything the session starts with. Log lines are requested at `warn` until
+         * [configure] runs on this thread before `mpv_initialize`. On Android TV it can override the device's
+         * MediaCodec subtitle plane defaults. Log lines are requested at `warn` until
          * [MpvPlayerConfig.setLogLevel] or [setLogLevel] says otherwise.
          *
          * @param listener receives this session's callbacks; see [Listener]. Callbacks may begin before this
@@ -109,7 +112,16 @@ class MpvPlayer private constructor(
             val player = MpvPlayer(nativeCreate(context.applicationContext), listener, hookTimeoutMillis)
             sessions[player.session] = player
             try {
-                MpvPlayerConfig(player.session).apply(configure)
+                val config = MpvPlayerConfig(player.session)
+                val tv = (context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+                    Configuration.UI_MODE_TYPE_TELEVISION || context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                if (tv) {
+                    val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else null
+                    tvOsdOptions(soc, Build.HARDWARE, Build.MANUFACTURER).forEach { (name, value) ->
+                        config.setOption(name, value)
+                    }
+                }
+                config.configure()
                 val result = nativeInit(player.session)
                 if (result < 0) throw MpvException("Failed to initialize mpv: error $result")
                 return player

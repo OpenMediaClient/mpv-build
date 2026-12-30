@@ -6,12 +6,14 @@
 # Stages:
 #   1. shallow-fetch shinchiro/mpv-winbuild-cmake at the commit pinned by the
 #      versions.json component `mpv-winbuild-cmake`
-#   2. pin every source winbuild builds to versions.json (pin_packages.py):
+#   2. pin every source winbuild builds (pin_packages.py): to versions.json
 #      the payload packages, its live-fetch toolchain packages (mingw-w64,
 #      llvm), the ffmpeg-side packages whose upstream tip cannot build
 #      against the pinned release ffmpeg and openssl (winbuild pins an
-#      unreleased master snapshot), then stage the resolved windows
-#      patch series and neutralize the check-git cache cascade
+#      unreleased master snapshot); every other git package, the rust
+#      nightly and cppwinrt's winmd to packages.json; then stage the
+#      resolved windows patch series and neutralize the check-git cache
+#      cascade. It fails if anything is left on a branch or other moving name
 #   3. cmake configure with the clang toolchain (aarch64 REQUIRES clang:
 #      gcc + aarch64 is a configure-time FATAL_ERROR upstream) and ccache
 #      baked into the cross-compiler wrappers. winbuild's
@@ -234,7 +236,9 @@ invalidate_stale_pins() {
           purge_component "$family"
         fi
       fi
-    elif find "$BUILD" -type d -name "$source_name-stamp" 2> /dev/null | grep -q .; then
+    # A download stamp claims a source; configure creates the stamp dir of
+    # every package, including the locked ones mpv's graph never clones.
+    elif find "$BUILD" -path "*/$source_name-stamp/$source_name-download" 2> /dev/null | grep -q .; then
       if [[ "$family" == "__sysroot_world__" ]]; then
         echo "==> $component stamps present without a source"
         purge_sysroot_world
@@ -243,6 +247,25 @@ invalidate_stale_pins() {
         purge_component "$family"
       fi
     fi
+  done
+  # A package restored with files in its build directory but no done stamp
+  # stopped part-way, and its objects were compiled against the dependencies
+  # of that day. The package reruns once a dependency moves, but make does
+  # not track headers in the sysroot: 2026-12-11, ffmpeg's build dir from a
+  # run that failed on branch-head sources kept libx265.o and
+  # vf_libplacebo.o compiled against newer x265 and libplacebo headers, and
+  # linking them against the pinned libraries failed, on that run and on
+  # every tree saved after it. Rebuild such packages from scratch. Neither
+  # half of the test is enough alone: configure creates every package's
+  # build directory, and winbuild's cleanup empties only git packages' (a
+  # finished libiconv, lzo or x265-10bit keeps its build tree).
+  local d name
+  for d in "$BUILD"/packages/*-prefix/src/*-build; do
+    name="$(basename "$d" -build)"
+    [[ -e "${d%/*}/$name-stamp/$name-done" ]] && continue
+    [[ -n "$(find "$d" -mindepth 1 -print -quit 2> /dev/null)" ]] || continue
+    echo "==> $name left unfinished by the restored build; purging: $name"
+    purge_component "$name"
   done
 }
 invalidate_stale_pins
@@ -271,8 +294,8 @@ check_patched_sources() {
       local list=() created
       [[ "$patches" == - ]] || IFS=: read -ra list <<< "$patches"
       # postremovebuild's `git clean -df` keeps ignored files, so a file the
-      # series creates under the source's .gitignore (libass's
-      # m4/ax_pthread.m4) outlives the reset and would block `git apply`.
+      # series creates under the source's .gitignore outlives the reset and
+      # would block `git apply`.
       if git -C "$src" reset --hard -q "$pinned" \
         && created="$(git -C "$src" apply --summary "${list[@]}" | sed -n 's/^ create mode [0-7]* //p')" \
         && { [[ -z "$created" ]] || (cd "$src" && while read -r path; do rm -f -- "$path"; done <<< "$created"); } \

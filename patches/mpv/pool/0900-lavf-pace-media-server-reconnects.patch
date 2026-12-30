@@ -1,0 +1,47 @@
+stream_lavf: pace retries for media server playback
+
+Use the retry intervals from MpvLoad.kt (edde746/mpv-build be4bf0d)
+when a host requests streamed reconnects on network errors. Plain mpv
+sets only reconnect=1 and reconnect_delay_max=7: capping those delays
+would prevent its normal stop condition. Keep that path unchanged.
+
+FFmpeg patch 0084 interprets the total as elapsed outage time when a cap
+is set. A host with its own cap or budget retains it, and explicit
+demuxer-lavf-o settings still override the inherited stream options.
+
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -165,6 +165,24 @@
+ 
+ static const char * const prefix[] = { "lavf://", "ffmpeg://" };
+ 
++static void pace_server_reconnects(AVDictionary **dict, const char *target_fmt)
++{
++    if (target_fmt && strcmp(target_fmt, "hls") && strcmp(target_fmt, "dash"))
++        return;
++
++    const AVDictionaryEntry *network = av_dict_get(*dict, "reconnect_on_network_error", NULL, 0);
++    const AVDictionaryEntry *streamed = av_dict_get(*dict, "reconnect_streamed", NULL, 0);
++    if (!network || strcmp(network->value, "1") || !streamed || strcmp(streamed->value, "1") ||
++        av_dict_get(*dict, "reconnect_delay_cap", NULL, 0))
++        return;
++
++    // Bound the backoff, not the number of requests. A segment has a
++    // shorter budget than a direct stream waiting for a server restart.
++    av_dict_set(dict, "reconnect_delay_cap", "5", 0);
++    av_dict_set(dict, "reconnect_delay_total_max", target_fmt ? "247" : "500",
++                AV_DICT_DONT_OVERWRITE);
++}
++
+ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
+                                  struct mpv_global *global, struct mp_log *log)
+ {
+@@ -227,6 +245,7 @@
+     struct stream_lavf_opts *lavf_opts =
+         mp_get_config_group(temp, global, &stream_lavf_conf);
+     mp_set_avdict(dict, lavf_opts->avopts);
++    pace_server_reconnects(dict, target_fmt);
+ 
+     talloc_free(temp);
+ }

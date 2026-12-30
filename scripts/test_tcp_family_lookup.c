@@ -525,6 +525,8 @@ static void run(const Scenario *sc)
 
     snprintf(what, sizeof(what), "returned %d, want %d", ret, sc->want_ret);
     check(ret == sc->want_ret, sc->name, what);
+    check(logged_errors == (sc->want_ret == AVERROR(EIO)), sc->name,
+          "only an unresolved hostname should log a lookup failure");
     snprintf(what, sizeof(what), "returned after %d ms, want %d..%d ms", elapsed_ms, sc->min_ms, sc->max_ms);
     check(elapsed_ms >= sc->min_ms && elapsed_ms <= sc->max_ms, sc->name, what);
     check(!atomic_load(&unspec_lookups), sc->name, "a hostname was resolved with AF_UNSPEC");

@@ -1,0 +1,61 @@
+apple: use the iOS timing defaults and retain the old OSD opt-out
+
+Port the iOS wakeup policy from MpvAppleOutput (edde746/mpv-build
+be4bf0d). Set defaults so users of MPVKit can override either one.
+Leave the host's choice of presentation clock alone.
+
+Existing clients turn off Core Image composition at startup. Only
+accept "no": that path is gone, and the separate PiP setting must
+remain independent.
+
+diff --git a/options/options.c b/options/options.c
+--- a/options/options.c
++++ b/options/options.c
+@@ -29,6 +29,7 @@
+ #include <math.h>
+ 
+ #include "config.h"
++#include <TargetConditionals.h>
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -1063,6 +1064,9 @@
+     .hls_bitrate = INT_MAX,
+     .cache_pause = true,
+     .cache_pause_wait = 1.0,
++#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
++    .coalesce_updates = true,
++#endif
+     .ab_loop = {MP_NOPTS_VALUE, MP_NOPTS_VALUE},
+     .ab_loop_count = -1,
+     .edition_id = -1,
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -360,6 +360,7 @@
+ };
+ 
+ struct avfoundation_opts {
++    int legacy_composite_osd;
+     bool pip_composite_osd;
+     int queue_slack_ms;
+     int presentation;
+@@ -5871,6 +5872,8 @@
+ #undef OPT_BASE_STRUCT
+ #define OPT_BASE_STRUCT struct avfoundation_opts
+ static const struct m_option avfoundation_options[] = {
++    // Older MPVKit hosts explicitly disable the removed Core Image path.
++    {"composite-osd", OPT_CHOICE(legacy_composite_osd, {"no", 0})},
+     {"pip-composite-osd", OPT_BOOL(pip_composite_osd)},
+     // Frames are presented by timestamp, so one may go to the layer up to
+     // this much earlier than its queue lead on a wakeup the player makes
+@@ -5890,6 +5893,9 @@
+     .opts = avfoundation_options,
+     .size = sizeof(struct avfoundation_opts),
+     .defaults = &(const struct avfoundation_opts){
++#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
++        .queue_slack_ms = 1,
++#endif
+         // tvOS has no PiP, so nothing needs the media timebase there; the
+         // host-time model is the one that never accumulates clock drift
+         // against mpv's audio-slaved schedule (plezy#1776).

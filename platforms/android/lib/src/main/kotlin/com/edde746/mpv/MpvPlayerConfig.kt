@@ -2,8 +2,8 @@ package com.edde746.mpv
 
 /**
  * Configuration of one native session before `mpv_initialize`, handed to the `configure` block of
- * [MpvPlayer.create] on the creating thread. Every write names that session. The library sets no option of its
- * own: what the session starts with is mpv's defaults plus what this block sets.
+ * [MpvPlayer.create] on the creating thread. Every write names that session. Options set in this block take
+ * precedence over the library's Android TV subtitle plane defaults.
  */
 class MpvPlayerConfig internal constructor(private val session: Long) {
     /**
@@ -14,7 +14,8 @@ class MpvPlayerConfig internal constructor(private val session: Long) {
     fun setOption(name: String, value: String) {
         val result = MpvPlayer.setOptionString(session, name, value)
         if (result < 0) {
-            throw MpvException("Failed to set option '$name' to '$value': error $result")
+            // Values can contain authorization headers or signed playback URLs.
+            throw MpvException("Failed to set option '$name': error $result")
         }
     }
 

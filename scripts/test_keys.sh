@@ -55,8 +55,15 @@ def run(repo, *args, expect=0, env=None):
     return result
 
 
-LIBRARIES = {"libass": ["libass"], "FFmpeg": ["libavcodec", "libavutil"], "libmpv": ["libmpv"]}
-COMPONENTS = {"libass": "libass", "FFmpeg": "ffmpeg", "libmpv": "mpv"}
+LIBRARIES = {
+    "libfreetype": ["libfreetype"],
+    "libass": ["libass"], "openssl": ["libcrypto", "libssl"],
+    "FFmpeg": ["libavcodec", "libavdevice", "libavfilter", "libavformat", "libavutil", "libswresample", "libswscale"],
+    "libmpv": ["libmpv"],
+}
+COMPONENTS = {
+    "libfreetype": "freetype", "libass": "libass", "openssl": "openssl", "FFmpeg": "ffmpeg", "libmpv": "mpv",
+}
 PLATFORMS = ("ios", "isimulator", "maccatalyst", "macos", "tvos", "tvsimulator")
 ASSET_BASE = "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-apple"
 # The publish run the record verbs stamp in these scenarios, and a later one.
@@ -95,16 +102,33 @@ VERSIONS = {
             # An override for another group must not touch apple's key.
             "overrides": {"android": {"version": "0.18.3-ndk"}},
         },
+        "freetype": {
+            "kind": "git",
+            "version": "2.15.0",
+            "url": "https://github.com/freetype/freetype",
+            "ref": "VER-2-15-0",
+            "provenance": "test fixture",
+            "platforms": ["apple", "android"],
+        },
+        "openssl": {
+            "kind": "git",
+            "version": "4.0.4",
+            "url": "https://github.com/openssl/openssl",
+            "ref": "openssl-4.0.4",
+            "provenance": "test fixture",
+            "platforms": ["apple", "android", "windows"],
+        },
         "spatialaudiobridge": {
             "kind": "git", "version": "1.6.1", "url": "https://example.invalid/spatial",
             "ref": "1" * 40, "commit": "1" * 40, "platforms": ["apple"],
         },
-        # A prebuilt dependency keys.py must leave alone.
+        # Compile-time and SwiftPM archives come from the same release.
         "libplacebo": {
             "kind": "prebuilt",
             "version": "7.351.0",
             "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.351.0/libplacebo-all.zip",
             "sha256": "0" * 64,
+            "swiftpm": {"name": "Libplacebo", "checksum": "1" * 64},
             "provenance": "test fixture",
             "platforms": ["apple"],
         },
@@ -149,6 +173,8 @@ def make_repo(directory):
     repo = Path(directory)
     (repo / "scripts").mkdir(parents=True)
     shutil.copy2(tool, repo / "scripts" / "keys.py")
+    shutil.copy2(root / "scripts/apple_sources.py", repo / "scripts/apple_sources.py")
+    shutil.copy2(root / "scripts/apple_ffmpeg_headers.txt", repo / "scripts/apple_ffmpeg_headers.txt")
     (repo / "scripts/build_spatial.py").write_text("# source build\n")
     # keys.py reads the series format through patches.py, so the fixture carries
     # it too; the sandbox mirrors the real scripts/ layout.
@@ -164,6 +190,8 @@ def make_repo(directory):
     (build_scripts / "Package.swift").write_text("// build scripts package\n", encoding="utf-8")
     (build_scripts / "XCFrameworkBuild" / "base.swift").write_text("// base\n", encoding="utf-8")
     (build_scripts / "XCFrameworkBuild" / "main.swift").write_text("// main\n", encoding="utf-8")
+    (repo / "platforms").mkdir()
+    (repo / "platforms" / "ffmpeg-deny.txt").write_text("decoder=a\n", encoding="utf-8")
     (repo / "scripts" / "merge_xcframeworks.py").write_text("# merge\n", encoding="utf-8")
 
     # mpv and ffmpeg carry patches; libass deliberately has no patches/ dir at
@@ -188,6 +216,26 @@ def make_repo(directory):
     return repo
 
 
+def thin_paths(library, statics, platform):
+    # Mirror the Apple driver's installed layout independently of the validator.
+    archs = {"ios": ["arm64"], "tvos": ["arm64", "arm64e"]}.get(platform, ["arm64", "x86_64"])
+    headers = {
+        "libmpv": ["mpv/" + h for h in ("client.h", "render.h", "render_gl.h", "render_d3d11.h", "stream_cb.h")],
+        "libfreetype": ["freetype2/ft2build.h", "freetype2/freetype/freetype.h"],
+        "libass": ["ass/ass.h", "ass/ass_types.h"],
+        "openssl": ["openssl/crypto.h", "openssl/ssl.h"],
+        "FFmpeg": (root / "scripts/apple_ffmpeg_headers.txt").read_text().splitlines(),
+    }[library]
+    config = {"libmpv": ["mpv"], "libfreetype": ["freetype2"], "openssl": ["libcrypto", "libssl", "openssl"]}
+    for header in headers:
+        yield f"include/{header}"
+    for arch in archs:
+        for static in statics:
+            yield f"lib/{platform}/thin/{arch}/lib/{static}.a"
+        for pc in config.get(library, statics):
+            yield f"pkgconfig-example/{platform}/{arch}/{pc}.pc"
+
+
 def build_artifacts(repo, libraries=LIBRARIES, platforms=PLATFORMS):
     """What a `make build` leg leaves in dist/release before record-platform."""
     release = repo / "dist" / "release"
@@ -196,11 +244,8 @@ def build_artifacts(repo, libraries=LIBRARIES, platforms=PLATFORMS):
         all_zip = release / f"{library}-all.zip"
         with zipfile.ZipFile(all_zip, "w") as archive:
             for platform in platforms:
-                for static in statics:
-                    archive.writestr(
-                        f"lib/{platform}/thin/arm64/lib/{static}.a", f"{library}-{platform}"
-                    )
-            archive.writestr("include/header.h", "// header")
+                for path in thin_paths(library, statics, platform):
+                    archive.writestr(path, f"{library}-{platform}")
         for static in statics:
             name = framework_name(static)
             with zipfile.ZipFile(release / f"{name}.xcframework.zip", "w") as archive:
@@ -233,7 +278,7 @@ def apple_libraries(repo):
 #    unified layout has landed.
 if (root / "versions.json").is_file() and (root / "toolchain" / "apple.txt").is_file():
     real = keys(root)
-    check(sorted(real) == ["FFmpeg", "libass", "libmpv"], f"real repo keys: {sorted(real)}")
+    check(sorted(real) == ["FFmpeg", "libass", "libfreetype", "libmpv", "openssl"], f"real repo keys: {sorted(real)}")
     check(
         all(
             len(value) == 12 and all(c in "0123456789abcdef" for c in value)
@@ -266,6 +311,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     repo = make_repo(tmp)
     before = keys(repo)
+    shutil.copy2(root / "scripts/apple_sources.py", repo / "scripts/apple_sources.py")
     (repo / "scripts/build_spatial.py").write_text("# changed source build\n")
     after = keys(repo)
     check(before["libmpv"] != after["libmpv"], "the spatial build script moves libmpv's key")
@@ -349,7 +395,7 @@ with tempfile.TemporaryDirectory() as tmp:
     write_versions(repo, versions)
     check(keys(repo) == before, "an android override must not move apple keys")
 
-    # An apple override moves exactly the overridden component's key.
+    # An Apple override also invalidates everything linked against it.
     versions = json.loads(json.dumps(VERSIONS))
     versions["components"]["libass"]["overrides"]["apple"] = {
         "version": "0.18.4",
@@ -358,7 +404,18 @@ with tempfile.TemporaryDirectory() as tmp:
     write_versions(repo, versions)
     overridden = keys(repo)
     check(before["libass"] != overridden["libass"], "an apple override must move libass's key")
-    check(before["libmpv"] == overridden["libmpv"], "an apple libass override only moves libass")
+    check({k for k in before if before[k] != overridden[k]} == {"libass", "FFmpeg", "libmpv"},
+          "an Apple libass override reaches both consumers")
+    for component, expected in [
+        ("freetype", {"libfreetype", "libass", "FFmpeg", "libmpv"}),
+        ("openssl", {"openssl", "FFmpeg", "libmpv"}),
+        ("ffmpeg", {"FFmpeg", "libmpv"}),
+    ]:
+        versions = json.loads(json.dumps(VERSIONS))
+        versions["components"][component]["version"] += "-bump"
+        write_versions(repo, versions)
+        after = keys(repo)
+        check({k for k in before if before[k] != after[k]} == expected, f"Apple rebuild set for {component}")
 
     # A base pin bump moves exactly that component's key.
     versions = json.loads(json.dumps(VERSIONS))
@@ -441,7 +498,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     repo = make_repo(tmp)
     stale = run(repo, "stale", "--platform-group", "apple").stdout.split()
-    check(sorted(stale) == ["FFmpeg", "libass", "libmpv"], f"a fresh repo is all stale: {stale}")
+    check(sorted(stale) == ["FFmpeg", "libass", "libfreetype", "libmpv", "openssl"], f"a fresh repo is all stale: {stale}")
     run(repo, "verify", expect=1)
 
     publish(repo)
@@ -459,7 +516,7 @@ with tempfile.TemporaryDirectory() as tmp:
     entry = apple_libraries(repo)["FFmpeg"]
     check(entry["key"] == expected_key, "the manifest records the computed key")
     check(
-        sorted(entry["frameworks"]) == ["Libavcodec", "Libavutil"],
+        sorted(entry["frameworks"]) == sorted(map(framework_name, LIBRARIES["FFmpeg"])),
         f"FFmpeg's frameworks come from its static libraries: {sorted(entry['frameworks'])}",
     )
     check(
@@ -467,7 +524,10 @@ with tempfile.TemporaryDirectory() as tmp:
         f"every platform is recorded: {sorted(entry['prebuilt'])}",
     )
     check(
-        entry["prebuilt"]["tvos"] == {"asset": f"FFmpeg-all-{expected_key}-tvos.zip", "assetBase": RUN_BASE},
+        entry["prebuilt"]["tvos"] == {
+            "asset": f"FFmpeg-all-{expected_key}-tvos.zip", "assetBase": RUN_BASE,
+            "checksum": hashlib.sha256((repo / "dist/release" / f"FFmpeg-all-{expected_key}-tvos.zip").read_bytes()).hexdigest(),
+        },
         f"prebuilt asset and its run's release: {entry['prebuilt']['tvos']}",
     )
     check(
@@ -492,13 +552,39 @@ with tempfile.TemporaryDirectory() as tmp:
     check(digest in package, "Package.swift carries the recorded checksum")
     check(
         "libplacebo-build/releases/download/7.351.0/Libplacebo.xcframework.zip" in package,
-        "prebuilt dependencies are left alone",
+        "the prebuilt target resolves to its pinned release",
     )
     check("1.0.26" not in package, "no release-version URL survives a render")
 
     rendered_again = run(repo, "render")
     check("already matches" in rendered_again.stdout, "render is idempotent")
     print("publish pass: manifest, asset names, checksums and Package.swift agree")
+
+# A prebuilt ABI change must wait for all of its consumers.
+with tempfile.TemporaryDirectory() as tmp:
+    repo = make_repo(tmp)
+    publish(repo)
+    package = repo / "Package.swift"
+    before = package.read_text()
+    versions = json.loads(json.dumps(VERSIONS))
+    pin = versions["components"]["libplacebo"]
+    pin["sha256"] = "a" * 64
+    write_versions(repo, versions)
+    check(set(run(repo, "stale").stdout.split()) == {"FFmpeg", "libmpv"}, "archive digest moves both consumers")
+    pin["url"] = pin["url"].replace("7.351.0", "7.387.0")
+    pin["version"] = "7.387.0"
+    pin["swiftpm"]["checksum"] = "b" * 64
+    write_versions(repo, versions)
+    run(repo, "render", expect=1)
+    check(package.read_text() == before, "refuse to pair new Libplacebo with old libraries")
+    shutil.rmtree(repo / "dist")
+    publish(repo, {k: LIBRARIES[k] for k in ("FFmpeg", "libmpv")}, release=LATER_RELEASE)
+    run(repo, "verify")
+    rendered = package.read_text()
+    check("/7.387.0/Libplacebo.xcframework.zip" in rendered and "b" * 64 in rendered,
+          "the refreshed consumer manifest moves Libplacebo and its checksum together")
+    package.write_text(rendered.replace("b" * 64, "c" * 64))
+    check("Libplacebo" in run(repo, "verify", expect=1).stdout, "verify checks prebuilt checksums")
 
 # 8. Every way the gate must fail.
 with tempfile.TemporaryDirectory() as tmp:
@@ -509,8 +595,7 @@ with tempfile.TemporaryDirectory() as tmp:
     good_package = package_path.read_text()
     good_manifest = (repo / "artifacts.json").read_text()
 
-    # Mutate a self-built framework's checksum, not the first one in the file:
-    # that belongs to a prebuilt dependency the gate deliberately ignores.
+    # Mutate a self-built framework's checksum.
     recorded = apple_libraries(repo)["libmpv"]["frameworks"]["Libmpv"]["checksum"]
     mutated = ("0" if recorded[0] != "0" else "1") + recorded[1:]
     package_path.write_text(good_package.replace(recorded, mutated), encoding="utf-8")
@@ -622,6 +707,140 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     run(repo, "verify")
     print("incremental publish: only the stale library's entry changes")
+
+# A bad ZIP can have a perfectly valid checksum. Reject it in the build leg
+# and again after collecting the independent legs, before changing the manifest.
+with tempfile.TemporaryDirectory() as tmp:
+    repo = make_repo(tmp)
+    release = repo / "dist/release"
+    release.mkdir(parents=True)
+    key = keys(repo)["openssl"]
+    for platform in PLATFORMS:
+        build_artifacts(repo, {"openssl": LIBRARIES["openssl"]}, [platform])
+        run(repo, "record-platform", "--platform", platform, "--release-dir", "dist/release")
+    for platform, missing in (
+        ("tvos", "lib/tvos/thin/arm64e/lib/libssl.a"),
+        ("macos", "pkgconfig-example/macos/x86_64/libcrypto.pc"),
+        ("ios", "include/openssl/ssl.h"),
+        ("ios", "pkgconfig-example/ios/arm64/openssl.pc"),
+    ):
+        named = release / f"openssl-all-{key}-{platform}.zip"
+        good = named.read_bytes()
+        raw = release / "openssl-all.zip"
+        with zipfile.ZipFile(raw, "w") as z:
+            for name in thin_paths("openssl", LIBRARIES["openssl"], platform):
+                if name != missing:
+                    z.writestr(name, "present")
+        damaged = raw.read_bytes()
+        for args in (["record-platform", "--platform", platform], ["record-frameworks", "--release", RUN_RELEASE]):
+            if args[0] == "record-frameworks":
+                named.write_bytes(damaged)
+            result = run(repo, *args, "--release-dir", "dist/release", expect=1)
+            check(missing in result.stderr, f"{args[0]} must identify missing {missing}")
+            check(not (repo / "artifacts.json").exists(), "a bad thin ZIP cannot enter the manifest")
+        named.write_bytes(good)
+    print("thin ZIPs: every platform and architecture checked before publication")
+
+# An FFmpeg entry header can remain present while its dependencies are missing.
+# Use a real recorded checksum for each damaged ZIP to exercise restore too.
+with tempfile.TemporaryDirectory() as tmp:
+    repo = make_repo(tmp)
+    publish(repo)
+    manifest = manifest_of(repo)
+    entry = manifest["platforms"]["apple"]["libraries"]["FFmpeg"]
+    record = entry["prebuilt"]["ios"]
+    release = repo / "dist/release"
+    named = release / record["asset"]
+    raw = release / "FFmpeg-all.zip"
+    cache = repo / "dist" / ("FFmpeg-prebuilt-" + entry["key"])
+    cache.mkdir()
+    cached = cache / named.name
+    shutil.copyfile(named, cached)
+    restore_cmd = [sys.executable, "scripts/apple_sources.py", "restore", "FFmpeg",
+                   ",".join(entry["frameworks"]), "ios=arm64"]
+    check(subprocess.check_output(restore_cmd, cwd=repo, text=True).strip() == "restored",
+          "complete FFmpeg headers must restore")
+    installed = repo / "dist/FFmpeg/ios/thin/arm64/include"
+    with zipfile.ZipFile(named) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    for header in ("libavutil/frame.h", "libavcodec/codec_id.h", "libavutil/avconfig.h"):
+        missing = "include/" + header
+        check(missing in files, f"the FFmpeg install must supply {missing}")
+        with zipfile.ZipFile(raw, "w") as z:
+            for name, data in files.items():
+                if name != missing:
+                    z.writestr(name, data)
+        damaged = raw.read_bytes()
+        result = run(repo, "record-platform", "--platform", "ios", "--release-dir", "dist/release", expect=1)
+        check(missing in result.stderr, f"record-platform must identify missing {missing}")
+        named.write_bytes(damaged)
+        prior = (repo / "artifacts.json").read_bytes()
+        result = run(repo, "record-frameworks", "--release", LATER_RELEASE, "--release-dir", "dist/release", expect=1)
+        check(missing in result.stderr, f"record-frameworks must identify missing {missing}")
+        check((repo / "artifacts.json").read_bytes() == prior, "invalid FFmpeg ZIP changed the manifest")
+        cached.write_bytes(damaged)
+        record["checksum"] = hashlib.sha256(damaged).hexdigest()
+        (repo / "artifacts.json").write_text(json.dumps(manifest))
+        result = subprocess.run(restore_cmd, cwd=repo, capture_output=True, text=True)
+        check(result.returncode != 0 and missing in result.stderr, f"restore must reject missing {missing}")
+        check((installed / header).is_file(), f"failed restore must preserve {header}")
+    print("FFmpeg thin ZIPs: dependent and generated headers required at all three gates")
+
+# Restore a self-built thin archive in isolation, including an interrupted
+# extraction, a poisoned download and a valid ZIP with missing inputs.
+with tempfile.TemporaryDirectory() as tmp:
+    repo = make_repo(tmp)
+    publish(repo)
+    manifest = manifest_of(repo)
+    entry = manifest["platforms"]["apple"]["libraries"]["openssl"]
+    record = entry["prebuilt"]["ios"]
+    command = [sys.executable, "scripts/apple_sources.py", "restore", "openssl", "Libcrypto,Libssl", "ios=arm64"]
+    cache = repo / "dist" / ("openssl-prebuilt-" + entry["key"])
+    cache.mkdir()
+    archive = repo / "dist/release" / record["asset"]
+    wget = repo / "wget"
+    wget.write_text('#!/bin/sh\ncp "dist/release/${3##*/}" "$2"\n')
+    wget.chmod(0o755)
+    env = dict(os.environ, PATH=str(repo) + os.pathsep + os.environ["PATH"])
+
+    def restore(ok=True, args=command):
+        result = subprocess.run(args, cwd=repo, capture_output=True, text=True, env=env)
+        check((result.returncode == 0) == ok, f"thin restore: {result.stderr}")
+        return result.stdout.strip()
+
+    def write_zip(omit=None):
+        with zipfile.ZipFile(archive, "w") as z:
+            for name in thin_paths("openssl", LIBRARIES["openssl"], "ios"):
+                if name != omit:
+                    z.writestr(name, "value=/path/to/workdir")
+        record["checksum"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (repo / "artifacts.json").write_text(json.dumps(manifest))
+
+    write_zip()
+    saved = cache / record["asset"]
+    (cache / "lib/ios").mkdir(parents=True)
+    saved.write_bytes(b"partial")
+    check(restore() == "restored", "restore downloads and validates incomplete archives")
+    target = repo / "dist/openssl/ios/thin/arm64"
+    lib = target / "lib/libssl.a"
+    check(lib.read_bytes() == b"value=/path/to/workdir", "thin library installed")
+    check((target / "lib/pkgconfig/openssl.pc").read_text() == "value=" + str(repo / "dist"), "pkg-config relocated")
+    lib.write_bytes(b"damaged")
+    restore()
+    check(lib.read_bytes() == b"value=/path/to/workdir", "altered extracted files are not reused")
+    archive.write_bytes(b"wrong download")
+    saved.write_bytes(b"damaged cache")
+    restore(False)
+    for omit in ("lib/ios/thin/arm64/lib/libcrypto.a", "include/openssl/ssl.h", "pkgconfig-example/ios/arm64/openssl.pc"):
+        write_zip(omit)
+        restore(False)
+        check(lib.read_bytes() == b"value=/path/to/workdir", "restore failure preserves last complete tree")
+    write_zip()
+    restore(False, command[:-1] + ["ios=arm64,x86_64"])
+    del record["checksum"]
+    (repo / "artifacts.json").write_text(json.dumps(manifest))
+    check(restore() == "build", "a legacy thin asset without a digest must be compiled locally")
+    check("openssl" in run(repo, "stale").stdout, "missing thin digest makes the library stale")
 
 # 10b. An apple entry recorded before per-run releases (prebuilt as bare names,
 #      no assetBase anywhere) keeps resolving to the group's legacy release,

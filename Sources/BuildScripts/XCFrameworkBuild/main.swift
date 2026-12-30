@@ -5,6 +5,21 @@ do {
     // Pins live in versions.json at the repository root; load them before
     // performCommand() changes the working directory to dist/.
     try Versions.load()
+    // A local use-prebuilt invocation may not have the workflow's libs=
+    // list. Never restore a binary built from different pins or patches.
+    if options.usePrebuilt {
+        let stale = try Utility.launch(path: "python3", arguments: [
+            "scripts/keys.py", "stale", "--platform-group", "apple",
+        ], isOutput: true)
+        for name in stale.split(whereSeparator: { $0.isWhitespace }) {
+            guard let library = Library(rawValue: String(name)) else {
+                fatalError("Unknown Apple build target from keys.py: \(name)")
+            }
+            if !options.libs.contains(library) {
+                options.libs.append(library)
+            }
+        }
+    }
     try Build.performCommand(options)
 
     // Dependency order matters: every library links against the ones before it.
@@ -13,7 +28,7 @@ do {
     let builds: [BaseBuild] = [
         // libass
         ZipBaseBuild(library: .libunibreak),
-        ZipBaseBuild(library: .libfreetype),
+        BuildFreetype(),
         ZipBaseBuild(library: .libfribidi),
         ZipBaseBuild(library: .libharfbuzz),
         BuildASS(),
@@ -22,7 +37,7 @@ do {
         ZipBaseBuild(library: .libbluray),
 
         // ffmpeg
-        ZipBaseBuild(library: .openssl),
+        BuildOpenSSL(),
         ZipBaseBuild(library: .libuavs3d),
         ZipBaseBuild(library: .libdovi),
         BuildVulkan(),
@@ -55,33 +70,20 @@ do {
     exit(1)
 }
 
-/// One component entry of `versions.json`. Unknown keys (platforms, overrides,
-/// provenance, ...) are ignored here: the Swift driver only consumes the pins
-/// it clones or downloads from.
+/// Resolved versions name the same source directories the Python driver prepares.
 struct ComponentPin: Decodable {
-    let kind: String
     let version: String
-    let url: String
-    let sha256: String?
-    let ref: String?
     let commit: String?
 }
 
-/// Reader for the repository-root `versions.json`, the single source of truth
-/// for every component's version and acquisition URL across all platform
-/// drivers. Loaded once at tool startup, while the working directory is still
-/// the repository root.
 enum Versions {
-    private struct Root: Decodable {
-        let formatVersion: Int
-        let components: [String: ComponentPin]
-    }
-
     private static var components: [String: ComponentPin] = [:]
 
-    static func load(from url: URL = URL.currentDirectory + "versions.json") throws {
-        let data = try Data(contentsOf: url)
-        components = try JSONDecoder().decode(Root.self, from: data).components
+    static func load() throws {
+        let pins = try Utility.launch(path: "python3", arguments: [
+            "scripts/apple_sources.py", "pins",
+        ], isOutput: true)
+        components = try JSONDecoder().decode([String: ComponentPin].self, from: Data(pins.utf8))
     }
 
     static func pin(_ name: String) -> ComponentPin {
@@ -104,6 +106,8 @@ enum Library: String, CaseIterable {
             return "mpv"
         case .FFmpeg:
             return "ffmpeg"
+        case .libfreetype:
+            return "freetype"
         default:
             return rawValue.lowercased()
         }
@@ -111,10 +115,6 @@ enum Library: String, CaseIterable {
 
     var version: String {
         Versions.pin(canonicalName).version
-    }
-
-    var url: String {
-        Versions.pin(canonicalName).url
     }
 
     /// The xcframework names this library publishes, in the order `Package.swift`
@@ -301,6 +301,11 @@ private class BuildMPV: BaseBuild {
             "-Djpeg=disabled",
             "-Dvapoursynth=disabled",
             "-Drubberband=disabled",
+            // HTTP goes through FFmpeg, whose connection reuse and TLS the
+            // engines rely on, never through a libcurl or subrandr the build
+            // Mac happens to have.
+            "-Dlibcurl=disabled",
+            "-Dsubrandr=disabled",
         ]
         array.append("-Dgpl=true")
         array.append("-Dspatial-audio=\(spatialTarget(platform: platform, arch: arch) == nil ? "disabled" : "enabled")")
@@ -368,12 +373,6 @@ private class BuildFFMPEG: BaseBuild {
         let lldbFile = URL.currentDirectory + "LLDBInitFile"
         try? FileManager.default.removeItem(at: lldbFile)
         FileManager.default.createFile(atPath: lldbFile.path, contents: nil, attributes: nil)
-        let path = directoryURL + "libavcodec/videotoolbox.c"
-        if let data = FileManager.default.contents(atPath: path.path), var str = String(data: data, encoding: .utf8) {
-            str = str.replacingOccurrences(of: "kCVPixelBufferOpenGLESCompatibilityKey", with: "kCVPixelBufferMetalCompatibilityKey")
-            str = str.replacingOccurrences(of: "kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey", with: "kCVPixelBufferMetalCompatibilityKey")
-            try? str.write(toFile: path.path, atomically: true, encoding: .utf8)
-        }
     }
 
     override func flagsDependencelibrarys() -> [Library] {
@@ -401,6 +400,15 @@ private class BuildFFMPEG: BaseBuild {
         try super.build(platform: platform, arch: arch)
         let buildURL = scratch(platform: platform, arch: arch)
         let prefix = thinDir(platform: platform, arch: arch)
+        // configure leaves a demuxer out without a word when a library it needs
+        // is missing (libxml2 for MPEG-DASH); scripts/check_demuxers.sh checks
+        // the other groups' builds.
+        let components = try String(
+            contentsOf: buildURL + "config_components.h", encoding: .utf8)
+        for demuxer in ["HLS", "DASH"]
+        where !components.contains("#define CONFIG_\(demuxer)_DEMUXER 1\n") {
+            fatalError("FFmpeg was configured without its \(demuxer) demuxer")
+        }
         let lldbFile = URL.currentDirectory + "LLDBInitFile"
         if let data = FileManager.default.contents(atPath: lldbFile.path),
             var str = String(data: data, encoding: .utf8)
@@ -459,6 +467,8 @@ private class BuildFFMPEG: BaseBuild {
 
     override func arguments(platform: PlatformType, arch: ArchType) -> [String] {
         var arguments = ffmpegConfiguers
+        // The native TLS verifier also links when consuming the static pkg-config files.
+        arguments.append("--extra-libs=-framework Security -framework CoreFoundation")
         if BaseBuild.options.enableDebug {
             arguments.append("--enable-debug")
             arguments.append("--disable-stripping")
@@ -525,8 +535,14 @@ private class BuildFFMPEG: BaseBuild {
             }
         }
 
-        return arguments
+        // Last: configure honours the last option that names a component.
+        return arguments + denied
     }
+
+    /// What no platform's FFmpeg carries, and why: platforms/ffmpeg-deny.txt.
+    private lazy var denied: [String] =
+        try! String(contentsOf: URL.currentDirectory + "../platforms/ffmpeg-deny.txt", encoding: .utf8)
+        .split(separator: "\n").filter { !$0.hasPrefix("#") }.map { "--disable-\($0)" }
 
     override func frameworkExcludeHeaders(_ framework: String) -> [String] {
         if framework == "Libavcodec" {
@@ -559,7 +575,6 @@ private class BuildFFMPEG: BaseBuild {
         "--enable-swresample", "--enable-swscale",
         "--disable-securetransport", "--disable-gnutls",
         "--disable-libtls", "--disable-mbedtls",
-        "--disable-devices", "--disable-outdevs", "--disable-indevs",
         // ,"--disable-pthreads"
         // ,"--disable-w32threads"
         // ,"--disable-os2threads"
@@ -592,6 +607,7 @@ private class BuildFFMPEG: BaseBuild {
         "--disable-filters",
         "--enable-filter=crop",
         "--enable-filter=acompressor",
+        "--enable-filter=aeval",
         "--enable-filter=aformat", "--enable-filter=amix", "--enable-filter=anull",
         "--enable-filter=aresample",
         "--enable-filter=areverse", "--enable-filter=asetrate", "--enable-filter=atempo",
@@ -623,6 +639,27 @@ private class BuildFFMPEG: BaseBuild {
 
 }
 
+/// Built here only until libass-build ships FreeType 2.15.0 or later (its pin's
+/// provenance in versions.json says why), with that prebuilt's options.
+private class BuildFreetype: BaseBuild {
+    init() {
+        super.init(library: .libfreetype)
+    }
+
+    override func arguments(platform: PlatformType, arch: ArchType) -> [String] {
+        [
+            // The SDK's libz. No HarfBuzz: it serves the autohinter alone.
+            "-Dzlib=enabled",
+            "-Dharfbuzz=disabled",
+            "-Dbzip2=disabled",
+            "-Dmmap=disabled",
+            "-Dpng=disabled",
+            "-Dbrotli=disabled",
+            "-Dhvf=disabled",
+        ]
+    }
+}
+
 private class BuildASS: BaseBuild {
     init() {
         super.init(library: .libass)
@@ -635,6 +672,7 @@ private class BuildASS: BaseBuild {
         return [
             "-Dasm=\(asm ? "enabled" : "disabled")",
             "-Dlibunibreak=enabled",
+            "-Dthreads=enabled",
             "-Dcoretext=enabled",
             "-Dfontconfig=disabled",
             "-Ddirectwrite=disabled",
@@ -644,6 +682,62 @@ private class BuildASS: BaseBuild {
             "-Dcompare=disabled",
             "-Dfuzz=disabled",
         ]
+    }
+}
+
+private class BuildOpenSSL: BaseBuild {
+    init() {
+        super.init(library: .openssl)
+    }
+
+    override func frameworks() throws -> [String] {
+        ["libcrypto", "libssl"]
+    }
+
+    override func environment(platform: PlatformType, arch: ArchType) -> [String: String] {
+        var environment = super.environment(platform: platform, arch: arch)
+        // Configure takes CFLAGS from the environment in place of its target's
+        // own "-O3 -Wall", so the optimization level goes back in here.
+        environment["CFLAGS"]! += " -O3"
+        // OpenSSL stamps "built on: <date>" into libcrypto (OpenSSL_version),
+        // which FFmpeg links. Its buildinf.h generator takes SOURCE_DATE_EPOCH
+        // instead of the clock, so a rebuild of a published key reproduces its
+        // bytes; 2020-01-01 is every group's epoch.
+        environment["SOURCE_DATE_EPOCH"] = "1577836800"
+        return environment
+    }
+
+    override func build(platform: PlatformType, arch: ArchType) throws {
+        let buildURL = scratch(platform: platform, arch: arch)
+        try FileManager.default.createDirectory(at: buildURL, withIntermediateDirectories: true, attributes: nil)
+        let environment = environment(platform: platform, arch: arch)
+        // The darwin64 targets carry the environment's own `-arch`. arm64e has
+        // none, so it takes iphoneos-cross, which adds no `-arch` and no assembly.
+        let target: String
+        switch arch {
+        case .arm64:
+            target = "darwin64-arm64"
+        case .x86_64:
+            target = "darwin64-x86_64"
+        case .arm64e:
+            target = "iphoneos-cross"
+        }
+        // Static, no config file, modules, dlopen, apps or tests: FFmpeg's tls
+        // and dtls protocols and av_random_bytes are the only callers. The
+        // algorithm and protocol trims are android's and windows'
+        // (platforms/android/scripts/openssl.sh). no-async as OpenSSL's own iOS
+        // targets: its fibres need makecontext, which tvOS does not have.
+        try Utility.launch(executableURL: directoryURL + "Configure", arguments: [
+            target, "--prefix=\(thinDir(platform: platform, arch: arch).path)", "--libdir=lib", "--release",
+            "no-shared", "no-module", "no-legacy", "no-dso", "no-autoload-config", "no-async",
+            "no-apps", "no-tests", "no-docs", "no-filenames", "no-err",
+            "no-ssl3", "no-ssl3-method", "no-ocsp", "no-cms", "no-cmp", "no-srp", "no-dh", "no-dsa", "no-cmac",
+            "no-whirlpool", "no-rmd160", "no-md4", "no-mdc2",
+            "no-camellia", "no-aria", "no-seed", "no-idea", "no-cast", "no-bf", "no-rc2", "no-rc4",
+            "no-sm2", "no-sm3", "no-sm4",
+        ], currentDirectoryURL: buildURL, environment: environment)
+        try Utility.launch(path: "/usr/bin/make", arguments: ["-j8", "build_sw"], currentDirectoryURL: buildURL, environment: environment)
+        try Utility.launch(path: "/usr/bin/make", arguments: ["install_sw"], currentDirectoryURL: buildURL, environment: environment)
     }
 }
 

@@ -1,0 +1,17 @@
+libmpv: enable the plain-text subtitle direction policy
+
+Use the common player setting from MpvOptions.kt (edde746/mpv-build
+be4bf0d). With patch 0264, tracks authored for VSFilter and those in
+logical order can both be rendered correctly. Embedders can override it.
+
+diff --git a/etc/builtin.conf b/etc/builtin.conf
+--- a/etc/builtin.conf
++++ b/etc/builtin.conf
+@@ -20,6 +20,7 @@
+ 
+ [libmpv]
+ config=no
++sub-vsfilter-bidi-compat=yes
+ idle=yes
+ terminal=no
+ input-terminal=no

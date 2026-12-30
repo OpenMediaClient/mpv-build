@@ -98,94 +98,6 @@ class ArgumentOptions {
     }
 }
 
-/// Reader for the apple section of the repo-root `artifacts.json`, the committed
-/// record of the content-addressed binaries published for the self-built
-/// libraries. The file is written by `scripts/keys.py`; a missing file or a
-/// missing library entry is a soft miss so that a fresh checkout can still
-/// build everything from source.
-final class BinaryManifest {
-    /// One published per-platform zip and where it is downloaded from.
-    struct Asset {
-        let name: String
-        let url: String
-    }
-
-    struct Entry {
-        let key: String
-        let prebuilt: [PlatformType: Asset]
-        /// Names of the frameworks this library publishes. The manifest on disk
-        /// nests an `{asset, checksum}` record per framework, but a prebuilt
-        /// restore only needs to know which names the entry carries (the zips
-        /// already contain the binary), so only the names are kept here.
-        let frameworks: Set<String>
-    }
-
-    private let entries: [String: Entry]
-
-    private static var didLoad = false
-    private static var loaded: BinaryManifest?
-
-    /// Lazily parsed manifest, or nil when it is absent or unreadable.
-    static var shared: BinaryManifest? {
-        if !didLoad {
-            didLoad = true
-            loaded = BinaryManifest(contentsOf: URL.currentDirectory + ["..", "artifacts.json"])
-        }
-        return loaded
-    }
-
-    init?(contentsOf url: URL) {
-        guard let data = FileManager.default.contents(atPath: url.path),
-              let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let root = (manifest["platforms"] as? [String: Any])?["apple"] as? [String: Any],
-              let assetBase = root["assetBase"] as? String
-        else {
-            return nil
-        }
-
-        var entries: [String: Entry] = [:]
-        for (name, value) in root["libraries"] as? [String: Any] ?? [:] {
-            guard let library = value as? [String: Any], let key = library["key"] as? String else {
-                continue
-            }
-            var prebuilt: [PlatformType: Asset] = [:]
-            for (platformName, recorded) in library["prebuilt"] as? [String: Any] ?? [:] {
-                guard let platform = PlatformType(rawValue: platformName) else {
-                    continue
-                }
-                // Every publish run uploads to a release of its own, so a
-                // record names its asset's download base; one recorded before
-                // per-run releases is the bare name, served from the section's.
-                if let asset = recorded as? String {
-                    prebuilt[platform] = Asset(name: asset, url: "\(assetBase)/\(asset)")
-                } else if let record = recorded as? [String: Any], let asset = record["asset"] as? String {
-                    let base = record["assetBase"] as? String ?? assetBase
-                    prebuilt[platform] = Asset(name: asset, url: "\(base)/\(asset)")
-                }
-            }
-            var frameworks: Set<String> = []
-            for (frameworkName, value) in library["frameworks"] as? [String: Any] ?? [:] {
-                // The published shape is validated even though only the name is
-                // kept: an incomplete entry must still read as missing so the
-                // library falls back to a source build.
-                guard let framework = value as? [String: Any],
-                      framework["asset"] is String,
-                      framework["checksum"] is String
-                else {
-                    continue
-                }
-                frameworks.insert(frameworkName)
-            }
-            entries[name] = Entry(key: key, prebuilt: prebuilt, frameworks: frameworks)
-        }
-        self.entries = entries
-    }
-
-    func entry(for library: Library) -> Entry? {
-        entries[library.rawValue]
-    }
-}
-
 class BaseBuild {
     static let defaultPath = "/Library/Frameworks/Python.framework/Versions/Current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     static var platforms = PlatformType.allCases.filter { $0 != .xros && $0 != .xrsimulator }
@@ -200,91 +112,27 @@ class BaseBuild {
     }
 
     func beforeBuild() throws {
-        let patchFiles = try patchFileURLs()
-        let expectedPatchState = patchFiles.isEmpty ? nil : try makePatchState(patchFiles: patchFiles)
-        let patchStateFile = patchStateURL()
-
-        if FileManager.default.fileExists(atPath: directoryURL.path) {
-            guard let expectedPatchState else {
-                return
-            }
-
-            let currentPatchState = try? String(contentsOf: patchStateFile, encoding: .utf8)
-            if currentPatchState == expectedPatchState {
-                return
-            }
-
-            print("Patch cache changed for \(library.rawValue); refreshing source checkout")
-            try FileManager.default.removeItem(at: directoryURL)
-            try? FileManager.default.removeItem(at: patchStateFile)
-        }
-
-        // pull code from git
-        try Utility.launch(path: "/usr/bin/git", arguments: ["-c", "advice.detachedHead=false", "clone", "--recursive", "--depth", "1", "--branch", library.version, library.url, directoryURL.path])
-
-        for patchFile in patchFiles {
-            try Utility.launch(path: "/usr/bin/git", arguments: ["apply", patchFile.path], currentDirectoryURL: directoryURL)
-        }
-
-        if let expectedPatchState {
-            try expectedPatchState.write(to: patchStateFile, atomically: true, encoding: .utf8)
-        }
-    }
-
-    private func patchesRootURL() -> URL {
-        URL.currentDirectory + "../patches/\(library.canonicalName)"
-    }
-
-    private func patchStateURL() -> URL {
-        directoryURL.appendingPathExtension("patch-state")
-    }
-
-    /// Resolved patch series for the apple platform group: the entries of
-    /// series.common followed by the entries of series.apple, each naming a
-    /// file in pool/. Series order is authoritative -- nothing is sorted. A
-    /// missing series file is an empty series; `#` comments and blank lines
-    /// are ignored. Mirrors `scripts/patches.py resolve <component> apple`.
-    private func patchFileURLs() throws -> [URL] {
-        let root = patchesRootURL()
-        var urls: [URL] = []
-        for series in ["series.common", "series.apple"] {
-            guard let data = FileManager.default.contents(atPath: (root + series).path),
-                  let text = String(data: data, encoding: .utf8)
-            else {
-                continue
-            }
-            for rawLine in text.split(separator: "\n") {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if line.isEmpty || line.hasPrefix("#") {
-                    continue
-                }
-                urls.append(root + ["pool", line])
-            }
-        }
-        return urls
-    }
-
-    private func makePatchState(patchFiles: [URL]) throws -> String {
-        var state = ""
-        state += "library=\(library.rawValue)\n"
-        state += "version=\(library.version)\n"
-        state += "url=\(library.url)\n"
-
-        for patchFile in patchFiles {
-            let data = try Data(contentsOf: patchFile)
-            state += "patch=\(patchFile.lastPathComponent)\n"
-            state += "bytes=\(data.count)\n"
-            state += data.base64EncodedString(options: [.lineLength64Characters])
-            state += "\n"
-        }
-
-        return state
+        // Use the same override-aware pin, verified checkout and patch
+        // series as CI. The driver runs in dist/ after Versions.load().
+        try Utility.launch(path: "python3", arguments: [
+            "../scripts/apple_sources.py", "source", library.rawValue,
+        ])
     }
 
     func buildALL() throws {
-        if let entry = prebuiltSource() {
-            try restoreFromPrebuilt(entry: entry)
-            return
+        if BaseBuild.options.usePrebuilt && !BaseBuild.options.libs.contains(library) {
+            let slices = BaseBuild.platforms.map { platform in
+                platform.rawValue + "=" + architectures(platform).map(\.rawValue).joined(separator: ",")
+            }
+            let result = try Utility.launch(path: "python3", arguments: [
+                "../scripts/apple_sources.py", "restore", library.rawValue,
+                library.frameworks.joined(separator: ","),
+            ] + slices, isOutput: true)
+            switch result.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "restored": return
+            case "build": break
+            default: fatalError("Unexpected Apple restore result for \(library.rawValue): \(result)")
+            }
         }
         print("Build \(library.rawValue) \(library.version) from source")
         try beforeBuild()
@@ -300,71 +148,6 @@ class BaseBuild {
         try packageRelease()
     }
 
-    /// Manifest entry to restore this library from, or nil when it has to be compiled.
-    /// A library is only restored when `use-prebuilt` was requested, it was not named in
-    /// `libs=`, and the manifest carries every platform zip plus every framework this
-    /// library publishes. Anything less falls back to compiling: correctness over speed.
-    func prebuiltSource() -> BinaryManifest.Entry? {
-        guard BaseBuild.options.usePrebuilt else {
-            return nil
-        }
-        if BaseBuild.options.libs.contains(library) {
-            return nil
-        }
-        guard let manifest = BinaryManifest.shared, let entry = manifest.entry(for: library) else {
-            print("No prebuilt entry for \(library.rawValue) in artifacts.json; building from source")
-            return nil
-        }
-        let missingPlatforms = BaseBuild.platforms.filter { entry.prebuilt[$0] == nil }
-        if !missingPlatforms.isEmpty {
-            print("Prebuilt \(library.rawValue) is missing platforms \(missingPlatforms.map(\.rawValue).joined(separator: ",")); building from source")
-            return nil
-        }
-        let missingFrameworks = library.frameworks.filter { !entry.frameworks.contains($0) }
-        if !missingFrameworks.isEmpty {
-            print("Prebuilt \(library.rawValue) is missing frameworks \(missingFrameworks.joined(separator: ",")); building from source")
-            return nil
-        }
-        return entry
-    }
-
-    /// Unpack the per-platform prebuilt zips of this library and lay them out under
-    /// `dist/<library>/` as if they had just been compiled. No xcframework is produced
-    /// locally: the published xcframeworks are what `Package.swift` links against.
-    private func restoreFromPrebuilt(entry: BinaryManifest.Entry) throws {
-        print("Restore \(library.rawValue) from prebuilt binaries (key \(entry.key))")
-        let unpackedURL = URL.currentDirectory + "\(library.rawValue)-prebuilt-\(entry.key)"
-        try FileManager.default.createDirectory(atPath: unpackedURL.path, withIntermediateDirectories: true, attributes: nil)
-        for platform in BaseBuild.platforms {
-            guard let asset = entry.prebuilt[platform] else {
-                continue
-            }
-            let zipURL = unpackedURL + asset.name
-            // delete invalid downloaded files
-            let attributes = try? FileManager.default.attributesOfItem(atPath: zipURL.path)
-            if let fileSize = attributes?[FileAttributeKey.size] as? UInt64, fileSize <= 0 {
-                try? FileManager.default.removeItem(at: zipURL)
-            }
-            if !FileManager.default.fileExists(atPath: zipURL.path) {
-                do {
-                    try Utility.launch(path: "wget", arguments: ["-O", asset.name, asset.url], currentDirectoryURL: unpackedURL)
-                } catch {
-                    try? FileManager.default.removeItem(at: zipURL)
-                    throw error
-                }
-            }
-            // the per-platform zips share one layout, so unpacking them all into the same
-            // directory rebuilds exactly the tree `packageRelease()` would have produced
-            if !FileManager.default.fileExists(atPath: (unpackedURL + ["lib", platform.rawValue]).path) {
-                try Utility.launch(path: "/usr/bin/unzip", arguments: ["-o", "-q", asset.name], currentDirectoryURL: unpackedURL)
-            }
-        }
-
-        try? FileManager.default.removeItem(at: URL.currentDirectory + library.rawValue)
-        try? FileManager.default.createDirectory(atPath: (URL.currentDirectory + library.rawValue).path, withIntermediateDirectories: true, attributes: nil)
-        restorePackagedArtifacts(from: unpackedURL)
-    }
-
     /// The `lib` directory holding one platform/arch slice inside an unpacked
     /// `-all.zip` tree. Most prebuilt releases use `ZipBaseBuild`'s
     /// `<root>/lib/<platform>/thin/<arch>/lib` layout; MoltenVK nests the slices
@@ -374,7 +157,7 @@ class BaseBuild {
     }
 
     /// Copy an unpacked `<library>-all*.zip` tree into `dist/<library>/<platform>/thin/<arch>/`.
-    /// Shared by prebuilt restores of self-built libraries, `ZipBaseBuild` and `BuildVulkan`.
+    /// Third-party archives only. Self-built thin archives are restored by apple_sources.py.
     func restorePackagedArtifacts(from unpackedURL: URL) {
         for platform in BaseBuild.platforms {
             for arch in architectures(platform) {
@@ -1004,20 +787,9 @@ class BaseBuild {
 class ZipBaseBuild : BaseBuild {
 
     override func beforeBuild() throws {
-        // unzip builded static library
-        let outputFileName = "\(library.rawValue).zip"
-        let outputFile = directoryURL + outputFileName
-        // delete invalid downloaded files
-        let attributes = try? FileManager.default.attributesOfItem(atPath: outputFile.path)
-        if let fileSize = attributes?[FileAttributeKey.size] as? UInt64, fileSize <= 0 {
-            try? FileManager.default.removeItem(atPath: directoryURL.path)
-        }
-        try! FileManager.default.createDirectory(atPath: directoryURL.path, withIntermediateDirectories: true, attributes: nil)
-
-        if !FileManager.default.fileExists(atPath: outputFile.path) {
-            try! Utility.launch(path: "wget", arguments: ["-O", outputFileName, library.url], currentDirectoryURL: directoryURL)
-            try! Utility.launch(path: "/usr/bin/unzip", arguments: ["-o",outputFileName], currentDirectoryURL: directoryURL)
-        }
+        try Utility.launch(path: "python3", arguments: [
+            "../scripts/apple_sources.py", "prebuilt", library.rawValue,
+        ])
     }
 
     override func buildALL() throws {

@@ -1,0 +1,17 @@
+libmpv: authenticate HTTPS peers with the configured trust source
+
+The FFmpeg backend defaults to verification off with libavformat 62.
+Keep the libmpv default independent of which HTTP backend is compiled.
+The host can still set a private CA file before initialization.
+
+diff --git a/etc/builtin.conf b/etc/builtin.conf
+--- a/etc/builtin.conf
++++ b/etc/builtin.conf
+@@ -18,6 +18,7 @@
+ idle=yes
+ screenshot-dir=~~desktop/
+ 
+ [libmpv]
++tls-verify=yes
+ config=no
+ sub-vsfilter-bidi-compat=yes

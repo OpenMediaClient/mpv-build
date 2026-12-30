@@ -3,6 +3,8 @@
 package com.edde746.mpv
 
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -35,6 +37,43 @@ object VideoRectPolicy {
         /** The `vo-mediacodec-video-rect` property value. */
         fun propertyValue(): String = "$viewportWidth,$viewportHeight,$left,$top,$right,$bottom"
     }
+
+    // Adapted from CroppedPlane.kt in edde746/mpv-build be4bf0d.
+    /** The visible rectangle in coded pixels, in the same orientation as the display rectangle. */
+    data class PictureCrop(val frameWidth: Int, val frameHeight: Int, val left: Int, val top: Int, val width: Int, val height: Int) {
+        init {
+            require(width > 0 && height > 0 && frameWidth >= width && frameHeight >= height)
+            require(left in 0..(frameWidth - width) && top in 0..(frameHeight - height))
+        }
+    }
+
+    /** Expand the Surface outwards so the visible crop, including anamorphic scaling, lands on [picture]. */
+    fun frameRect(picture: Rect, crop: PictureCrop): Rect {
+        val sx = (picture.right.toDouble() - picture.left) / crop.width
+        val sy = (picture.bottom.toDouble() - picture.top) / crop.height
+        return picture.copy(
+            left = floor(picture.left - crop.left * sx).toInt(),
+            top = floor(picture.top - crop.top * sy).toInt(),
+            right = ceil(picture.right + (crop.frameWidth - crop.left - crop.width) * sx).toInt(),
+            bottom = ceil(picture.bottom + (crop.frameHeight - crop.top - crop.height) * sy).toInt(),
+        )
+    }
+
+    /** Mask one blended edge pixel on cut sides, retaining a nonempty OSD rectangle. */
+    fun uncoveredRect(picture: Rect, crop: PictureCrop): Rect {
+        val horizontal = picture.right - picture.left > 2
+        val vertical = picture.bottom - picture.top > 2
+        return picture.copy(
+            left = picture.left + if (horizontal && crop.left > 0) 1 else 0,
+            top = picture.top + if (vertical && crop.top > 0) 1 else 0,
+            right = picture.right - if (horizontal && crop.left + crop.width < crop.frameWidth) 1 else 0,
+            bottom = picture.bottom - if (vertical && crop.top + crop.height < crop.frameHeight) 1 else 0,
+        )
+    }
+
+    /** On devices with transparent bars, force opaque bars only for cropped SDR output. */
+    fun cropLetterboxFill(crop: PictureCrop, hdrOutput: Boolean): Boolean =
+        !hdrOutput && (crop.width < crop.frameWidth || crop.height < crop.frameHeight)
 
     /**
      * The picture's bounds as laid out, not clipped to the viewport (cover and zoom need the signed margins), or null

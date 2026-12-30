@@ -1,0 +1,16 @@
+libmpv: keep bitmap subtitles at SDR white on desktop HDR outputs
+
+Adopt the Wayland and Win32 video host defaults from be4bf0d.
+These are player defaults and the host can still override them.
+
+diff --git a/etc/builtin.conf b/etc/builtin.conf
+--- a/etc/builtin.conf
++++ b/etc/builtin.conf
+@@ -22,6 +22,7 @@
+ tls-verify=yes
+ config=no
+ sub-vsfilter-bidi-compat=yes
++image-subs-hdr-peak=sdr
+ idle=yes
+ terminal=no
+ input-terminal=no

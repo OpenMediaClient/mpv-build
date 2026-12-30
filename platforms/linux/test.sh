@@ -63,6 +63,19 @@ if checkout_verified_ref "$unreachable" release "$approved_commit" "$checkout" "
 fi
 assert_absent "$checkout"
 
+# A pin on a commit no tag names (an upstream commit between releases) has the
+# commit as its ref: it is fetched by itself, and still answers to the pin.
+printf 'untagged\n' >"$repository/input.txt"
+git -C "$repository" commit --quiet -am untagged
+untagged_commit="$(git -C "$repository" rev-parse HEAD)"
+checkout_verified_ref "file://$repository" "$untagged_commit" "$untagged_commit" "$checkout"
+[ "$(git -C "$checkout" rev-parse HEAD)" = "$untagged_commit" ] ||
+  fail "a commit ref checked out the wrong commit"
+if checkout_verified_ref "file://$repository" "$untagged_commit" "$approved_commit" "$checkout"; then
+  fail "a commit ref that is not the pinned commit was accepted"
+fi
+assert_absent "$checkout"
+
 printf 'second\n' >"$repository/input.txt"
 git -C "$repository" commit --quiet -am second
 git -C "$repository" -c tag.gpgsign=false tag --force release >/dev/null
@@ -95,6 +108,9 @@ libplacebo_version="7.7.7"
 libass_version="4.4.4"
 mpv_version="8.8.8"
 nv_codec_headers_version="5.5.5"
+wayland_version="1.1.1"
+libxml2_version="3.3.3"
+uchardet_version="0.1.2"
 
 # Each stub records the vector it was called with, one argument per line, plus
 # the directory it ran in - which is what tells mpv's meson call apart from
@@ -201,6 +217,35 @@ git -C "$nv_codec_headers_repository" commit --quiet -m nv-codec-headers
 git -C "$nv_codec_headers_repository" -c tag.gpgsign=false tag release
 nv_codec_headers_commit="$(git -C "$nv_codec_headers_repository" rev-parse HEAD)"
 
+# wayland is a meson build the recording meson stub stands in for.
+wayland_repository="$temporary/wayland-source"
+init_repository "$wayland_repository"
+printf 'stub wayland\n' >"$wayland_repository/meson.build"
+git -C "$wayland_repository" add meson.build
+licence "$wayland_repository" COPYING
+git -C "$wayland_repository" commit --quiet -m wayland
+git -C "$wayland_repository" -c tag.gpgsign=false tag release
+wayland_commit="$(git -C "$wayland_repository" rev-parse HEAD)"
+
+# libxml2 is a meson build and uchardet a CMake one, for the same stubs.
+libxml2_repository="$temporary/libxml2-source"
+init_repository "$libxml2_repository"
+printf 'stub libxml2\n' >"$libxml2_repository/meson.build"
+git -C "$libxml2_repository" add meson.build
+licence "$libxml2_repository" Copyright
+git -C "$libxml2_repository" commit --quiet -m libxml2
+git -C "$libxml2_repository" -c tag.gpgsign=false tag release
+libxml2_commit="$(git -C "$libxml2_repository" rev-parse HEAD)"
+
+uchardet_repository="$temporary/uchardet-source"
+init_repository "$uchardet_repository"
+printf 'stub uchardet\n' >"$uchardet_repository/CMakeLists.txt"
+git -C "$uchardet_repository" add CMakeLists.txt
+licence "$uchardet_repository" COPYING
+git -C "$uchardet_repository" commit --quiet -m uchardet
+git -C "$uchardet_repository" -c tag.gpgsign=false tag release
+uchardet_commit="$(git -C "$uchardet_repository" rev-parse HEAD)"
+
 # libass builds autotools-style out of its fork checkout: the committed
 # autogen.sh stands in for autoreconf and plants the recording configure stub,
 # which is exactly the sequence the real build runs.
@@ -269,6 +314,27 @@ cat >"$manifest" <<JSON
           "commit": "$libplacebo_commit"
         }
       }
+    },
+    "wayland": {
+      "kind": "git",
+      "version": "$wayland_version",
+      "url": "file://$wayland_repository",
+      "ref": "release",
+      "commit": "$wayland_commit"
+    },
+    "libxml2": {
+      "kind": "git",
+      "version": "$libxml2_version",
+      "url": "file://$libxml2_repository",
+      "ref": "release",
+      "commit": "$libxml2_commit"
+    },
+    "uchardet": {
+      "kind": "git",
+      "version": "$uchardet_version",
+      "url": "file://$uchardet_repository",
+      "ref": "release",
+      "commit": "$uchardet_commit"
     },
     "libass": {
       "kind": "git",
@@ -384,6 +450,11 @@ assert_argument "$mpv_meson" "-Dvaapi-wayland=enabled" "mpv's meson setup"
 assert_argument "$mpv_meson" "-Dcuda-hwaccel=enabled" "mpv's meson setup"
 assert_argument "$mpv_meson" "-Dcuda-interop=enabled" "mpv's meson setup"
 
+# Without uchardet mpv reads a text subtitle that isn't UTF-8 as Latin-1.
+assert_argument "$mpv_meson" "-Duchardet=enabled" "mpv's meson setup"
+# An exported libxml2 would answer for the system's in the embedder's process.
+assert_argument "$mpv_meson" "-Dc_link_args=-Wl,--exclude-libs,libxml2.a:libuchardet.a" "mpv's meson setup"
+
 # vaapi and nvdec have to reach ffmpeg too, or mpv's hwdec has no decoder
 # behind them (nvdec additionally needs ffnvcodec itself enabled). And
 # the bundled ffmpeg needs a software AV1 decoder: its native av1 codec is
@@ -393,6 +464,7 @@ ffmpeg_configure="$(recorded_call configure "ffmpeg-$ffmpeg_version")" ||
   fail "the build plan never configured ffmpeg"
 assert_argument "$ffmpeg_configure" "--enable-vaapi" "ffmpeg's configure"
 assert_argument "$ffmpeg_configure" "--enable-libdav1d" "ffmpeg's configure"
+assert_argument "$ffmpeg_configure" "--enable-libxml2" "ffmpeg's configure"
 assert_argument "$ffmpeg_configure" "--enable-ffnvcodec" "ffmpeg's configure"
 assert_argument "$ffmpeg_configure" "--enable-nvdec" "ffmpeg's configure"
 
@@ -404,15 +476,32 @@ tail -n +3 "$ffmpeg_configure" | sed -n 's/^--enable-filter=//p' | tr ',' '\n' |
   grep -Fxq scale_vaapi ||
   fail "ffmpeg's configure does not enable the scale_vaapi filter"
 
-# The two filters a speech boost is made of. A player that asks for an `af`
-# chain naming a filter the build does not carry is refused the whole write —
-# not the one filter — so a list trimmed back here takes the feature out at
-# the far end, where the only symptom is an option error in a log.
-for filter in acompressor equalizer; do
+# Filters players name in `af` chains: acompressor and equalizer make a speech
+# boost, and aeval rewrites a range of samples (one channel silenced, a tone in
+# place of a passage). A player that asks for an `af` chain naming a filter the
+# build does not carry is refused the whole write — not the one filter — so a
+# list trimmed back here takes the feature out at the far end, where the only
+# symptom is an option error in a log.
+for filter in acompressor aeval equalizer; do
   tail -n +3 "$ffmpeg_configure" | sed -n 's/^--enable-filter=//p' | tr ',' '\n' |
     grep -Fxq "$filter" ||
     fail "ffmpeg's configure does not enable the $filter filter"
 done
+
+# What mpv builds deinterlace=ivtc from. Without one of them it deinterlaces
+# instead, with a warning in the log.
+for filter in bwdif decimate fieldmatch fps; do
+  tail -n +3 "$ffmpeg_configure" | sed -n 's/^--enable-filter=//p' | tr ',' '\n' |
+    grep -Fxq "$filter" ||
+    fail "ffmpeg's configure does not enable the $filter filter"
+done
+
+# The formats every platform leaves out come from one list; a driver that stops
+# reading it still builds and plays, with all of them back in.
+assert_argument "$ffmpeg_configure" "--disable-devices" "ffmpeg's configure"
+tail -n +3 "$ffmpeg_configure" | sed -n 's/^--disable-decoder=//p' | tr ',' '\n' |
+  grep -Fxq magicyuv ||
+  fail "ffmpeg's configure does not leave out platforms/ffmpeg-deny.txt's decoders"
 
 # FFmpeg's DWARF is what names its frames in libmpv crash reports, and losing
 # it fails as quietly as a lost hwdec: the build still plays, the symbols zip
@@ -437,14 +526,35 @@ dav1d_meson="$(recorded_call meson "dav1d-v$dav1d_version")" ||
   fail "the build plan never ran meson in the dav1d source tree"
 assert_argument "$dav1d_meson" "--default-library=static" "dav1d's meson setup"
 
+# libxml2 and uchardet likewise: a shared one would tie libmpv to a soname that
+# differs between distributions, or that few hosts have.
+libxml2_meson="$(recorded_call meson "libxml2-$libxml2_version")" ||
+  fail "the build plan never ran meson in the libxml2 source tree"
+assert_argument "$libxml2_meson" "--default-library=static" "libxml2's meson setup"
+# Of cmake's three calls there (configure, build, install), the first alone has it.
+uchardet_static=
+for candidate in "$records"/record.*; do
+  if [ "$(basename -- "$(sed -n 2p "$candidate")")" = "uchardet-$uchardet_version" ] &&
+    grep -Fxq -- "-DBUILD_SHARED_LIBS=OFF" "$candidate"; then
+    uchardet_static=1
+  fi
+done
+[ -n "$uchardet_static" ] || fail "uchardet's cmake does not pass -DBUILD_SHARED_LIBS=OFF"
+
 # libplacebo runs meson as well, and its call carries no Wayland flag: finding
 # it separately is what proves the directory above really discriminated.
 recorded_call meson "libplacebo-v$libplacebo_version" >/dev/null ||
   fail "the build plan never ran meson in the libplacebo source tree"
 
+# mpv's pin needs newer wayland headers and scanner than the container has;
+# they must land in the prefix mpv's meson resolves against.
+wayland_meson="$(recorded_call meson "wayland-$wayland_version")" ||
+  fail "the build plan never ran meson in the wayland source tree"
+assert_argument "$wayland_meson" "--prefix=$(realpath "$temporary/prefix")" "wayland's meson setup"
+
 # libass is the fork the whole platform set renders subtitles with, so the
 # build must configure OUR checkout - the directory pins that - and must pin
-# static, PIC and fontconfig rather than trust autodetection, for the same
+# static, PIC, fontconfig and threads rather than trust autodetection, for the same
 # silent-degradation reasons as mpv's feature flags.
 libass_configure="$(recorded_call configure "libass-$libass_version")" ||
   fail "the build plan never configured libass"
@@ -452,6 +562,7 @@ assert_argument "$libass_configure" "--enable-static" "libass's configure"
 assert_argument "$libass_configure" "--disable-shared" "libass's configure"
 assert_argument "$libass_configure" "--with-pic" "libass's configure"
 assert_argument "$libass_configure" "--enable-fontconfig" "libass's configure"
+assert_argument "$libass_configure" "--enable-pthreads" "libass's configure"
 
 # The tarball ships a licence text for every component its key lists, which
 # package.sh refuses to package without; the build collects them from the
@@ -481,5 +592,32 @@ if SRCDIR="$fixed_srcdir" run_build "$manifest" >"$temporary/srcdir-taken.log" 2
   fail "an existing SRCDIR was accepted"
 fi
 [ -f "$fixed_srcdir/keep" ] || fail "a refused SRCDIR lost its contents"
+
+# ─── The C++ runtime check ──────────────────────────────────────────────────
+# package.sh runs check-cxx-runtime.sh on every library it ships. The failure
+# it exists for is a C link of a C++ call: libmpv linked the static
+# libplacebo with the C driver, and std::from_chars stayed undefined with no
+# libstdc++ to bind it to. The same link, once without and once with
+# -lstdc++, must fail and pass the check. It needs a cc that links ELF with
+# binutils' nm, which the CI runner and the build container have.
+if [ "$(uname -s)" = Linux ] && command -v cc >/dev/null && command -v nm >/dev/null; then
+  runtime="$temporary/cxx-runtime"
+  mkdir -p "$runtime"
+  cat >"$runtime/parse.c" <<'C'
+extern void from_chars_float(void) __asm__("_ZSt10from_charsPKcS0_RfSt12chars_format");
+void parse(void) { from_chars_float(); }
+C
+  cc -shared -fPIC -o "$runtime/libunbound.so" "$runtime/parse.c"
+  cc -shared -fPIC -o "$runtime/libbound.so" "$runtime/parse.c" -lstdc++
+  if bash "$SCRIPT_DIR/check-cxx-runtime.sh" "$runtime/libunbound.so" 2>"$runtime/unbound.log"; then
+    fail "check-cxx-runtime.sh passed a std:: call no libstdc++ was linked for"
+  fi
+  grep -Fq _ZSt10from_charsPKcS0_RfSt12chars_format "$runtime/unbound.log" ||
+    fail "check-cxx-runtime.sh did not name the unbound symbol"
+  bash "$SCRIPT_DIR/check-cxx-runtime.sh" "$runtime/libbound.so" ||
+    fail "check-cxx-runtime.sh refused a std:: call bound to libstdc++"
+else
+  echo "C++ runtime check: skipped (no cc and nm linking ELF here)"
+fi
 
 echo "Linux native acquisition and build plan verification passed"

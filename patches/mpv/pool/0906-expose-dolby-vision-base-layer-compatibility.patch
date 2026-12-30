@@ -1,0 +1,83 @@
+demux: expose the Dolby Vision base layer compatibility ID
+
+Let a display host distinguish SDR profile 8.2 from HDR variants before
+choosing the display mode. Keep the existing profile and level intact.
+
+diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
+--- a/demux/demux_mkv.c
++++ b/demux/demux_mkv.c
+@@ -1987,6 +1987,7 @@
+ 
+         sh_v->dovi = true;
+         sh_v->dv_level = track->dovi_config->dv_level;
++        sh_v->dv_bl_signal_compatibility_id = track->dovi_config->dv_bl_signal_compatibility_id;
+         sh_v->dv_profile = track->dovi_config->dv_profile;
+         sh_v->dv_el_present = track->dovi_config->bl_present_flag &&
+                               track->dovi_config->el_present_flag;
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -834,6 +834,7 @@
+             sh->codec->dovi = true;
+             sh->codec->dv_profile = cfg->dv_profile;
+             sh->codec->dv_level = cfg->dv_level;
++            sh->codec->dv_bl_signal_compatibility_id = cfg->dv_bl_signal_compatibility_id;
+             sh->codec->dv_el_present = cfg->bl_present_flag && cfg->el_present_flag;
+         }
+ 
+diff --git a/demux/dovi_split.c b/demux/dovi_split.c
+--- a/demux/dovi_split.c
++++ b/demux/dovi_split.c
+@@ -113,6 +113,7 @@
+         el->codec->dovi = true;
+         el->codec->dv_profile = cfg->dv_profile;
+         el->codec->dv_level = cfg->dv_level;
++        el->codec->dv_bl_signal_compatibility_id = cfg->dv_bl_signal_compatibility_id;
+         el->codec->dv_el_present = cfg->el_present_flag;
+         break;
+     }
+diff --git a/demux/stheader.h b/demux/stheader.h
+--- a/demux/stheader.h
++++ b/demux/stheader.h
+@@ -178,6 +178,7 @@
+     bool dovi;
+     uint8_t dv_profile;
+     uint8_t dv_level;
++    uint8_t dv_bl_signal_compatibility_id;
+     bool dv_el_present;     // BL and EL interleaved in this stream (Profile 7)
+ 
+     // STREAM_VIDEO + STREAM_AUDIO
+diff --git a/player/command.c b/player/command.c
+--- a/player/command.c
++++ b/player/command.c
+@@ -2255,6 +2255,8 @@
+         {"dolby-vision-profile", SUB_PROP_INT(p.dv_profile),
+                         .unavailable = !p.dovi},
+         {"dolby-vision-level", SUB_PROP_INT(p.dv_level),
++                        .unavailable = !p.dovi},
++        {"dolby-vision-compatibility-id", SUB_PROP_INT(p.dv_bl_signal_compatibility_id),
+                         .unavailable = !p.dovi},
+         {"metadata", SUB_PROP_KEYVALUE_LIST(tag_list),
+                         .unavailable = !tags->num_keys},
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -3743,6 +3743,10 @@
+     ``track-list/N/dolby-vision-profile``, ``track-list/N/dolby-vision-level``
+         Dolby Vision profile and level. May not be available if the container
+         does not provide this information.
++
++    ``track-list/N/dolby-vision-compatibility-id``
++        Dolby Vision base layer signal compatibility ID from the container.
++        For example, profile 8 with ID 2 has an SDR base layer.
+ 
+     ``track-list/N/metadata``,
+         Works like the ``metadata`` property, but it accesses metadata that is
+@@ -3802,6 +3806,7 @@
+                 "replaygain-album-gain" MPV_FORMAT_DOUBLE
+                 "dolby-vision-profile" MPV_FORMAT_INT64
+                 "dolby-vision-level" MPV_FORMAT_INT64
++                "dolby-vision-compatibility-id" MPV_FORMAT_INT64
+                 "metadata"           MPV_FORMAT_NODE_MAP
+                     (key and string value for each metadata entry)
+ 

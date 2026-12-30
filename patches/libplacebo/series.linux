@@ -7,3 +7,18 @@
 # way an array too large for plain uniforms reaches the shader at all; desktop
 # GL is untouched.
 0002-opengl-enable-ubos-on-gles.patch
+#
+# The render API's gpu-next backend on OpenGL (mpv's linux pin), fixed
+# upstream after v7.387.0: subtitles and overlays uploaded through a buffer
+# that was created empty and written after (overlay glitches, mpv PR #18845's
+# review), and the format of every wrapped framebuffer leaked, one per
+# rendered frame.
+0003-gpu-utils-create-the-buffer-of-pl-tex-upload-pbo-with-its-data.patch
+0004-opengl-fix-leak-of-the-format-of-wrapped-framebuffers.patch
+#
+# libmpv links the static libplacebo with the C driver, which adds no C++
+# runtime, so convert.cc's std::to_chars/std::from_chars stayed undefined in
+# libmpv.so with no DT_NEEDED on libstdc++.so.6: the first glsl-shaders parse
+# ended a process that had not loaded libstdc++ itself (issue #34). This puts
+# -lstdc++ into libplacebo.pc after -lplacebo.
+0005-meson-list-libstdc-among-the-dependencies-of-a-static-build.patch

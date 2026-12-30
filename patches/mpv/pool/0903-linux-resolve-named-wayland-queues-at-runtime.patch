@@ -1,0 +1,54 @@
+wayland: use named queues when provided by the host
+
+The 1.23 headers expose named queues. A strong import prevents a direct
+libmpv consumer from linking against Ubuntu 24.04's shared Wayland 1.22,
+even when the consumer never opens an mpv-owned Wayland window.
+
+diff --git a/video/out/wayland_common.c b/video/out/wayland_common.c
+--- a/video/out/wayland_common.c
++++ b/video/out/wayland_common.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <limits.h>
+ #include <linux/input-event-codes.h>
+@@ -3371,6 +3372,18 @@
+     return fallback_output;
+ }
+ 
++#if HAVE_WAYLAND_PROTOCOLS_1_41
++// Queue names are diagnostic. Keep them on Wayland 1.23+ without a
++// hard dependency on the new symbol for directly linked clients.
++static struct wl_event_queue *create_color_queue(struct wl_display *display,
++                                                 const char *name)
++{
++    struct wl_event_queue *(*create_named)(struct wl_display *, const char *) =
++        dlsym(RTLD_DEFAULT, "wl_display_create_queue_with_name");
++    return create_named ? create_named(display, name) : wl_display_create_queue(display);
++}
++#endif
++
+ static void get_compositor_preferred_description(struct vo_wayland_state *wl)
+ {
+ #if HAVE_WAYLAND_PROTOCOLS_1_41
+@@ -3384,7 +3397,7 @@
+         wp_color_management_surface_feedback_v1_get_preferred(wl->color_surface_feedback);
+     struct wp_image_description_info_v1 *description_info =
+         wp_image_description_v1_get_information(image_description);
+-    struct wl_event_queue *image_description_info_queue = wl_display_create_queue_with_name(wl->display, "image description info queue");
++    struct wl_event_queue *image_description_info_queue = create_color_queue(wl->display, "image description info queue");
+     wl->image_description_info_done = false;
+     wl_proxy_set_queue((struct wl_proxy *)description_info, image_description_info_queue);
+     wp_image_description_info_v1_add_listener(description_info, &image_description_info_listener, wd);
+@@ -4669,7 +4682,7 @@
+     if (wl->color_manager) {
+         wl->color_surface_feedback = wp_color_manager_v1_get_surface_feedback(wl->color_manager, wl->callback_surface);
+         wp_color_management_surface_feedback_v1_add_listener(wl->color_surface_feedback, &surface_feedback_listener, wl);
+-        wl->color_queue = wl_display_create_queue_with_name(wl->display, "image description creator queue");
++        wl->color_queue = create_color_queue(wl->display, "image description creator queue");
+     } else {
+         MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
+                    wp_color_manager_v1_interface.name);

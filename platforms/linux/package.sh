@@ -136,6 +136,22 @@ if [ "$found_pkgconfig" -eq 0 ]; then
   exit 1
 fi
 
+# Plezy links an executable directly. Resolve libmpv's imports with the
+# host libraries, outside the build prefix (notably Noble's Wayland 1.22).
+# A shared-library link or a lazy dlopen alone would miss newer symbols.
+cc -x c - -o "$debug/consumer" -I"$stage/include" -L"$stage/$libmpv_rel" \
+  -Wl,--no-allow-shlib-undefined -Wl,-rpath-link,"$stage/lib" -lmpv -lwayland-client <<'C'
+#include <mpv/client.h>
+#include <wayland-client.h>
+int main(void) {
+    return !mpv_client_api_version() || !wl_display_interface.name;
+}
+C
+
+# Check peer and hostname validation on the same .so the app will load.
+LD_LIBRARY_PATH="$stage/lib:$stage/$libmpv_rel${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  python3 "$REPO_ROOT/scripts/test_libmpv_tls.py" "$stage/$libmpv_rel/libmpv.so"
+
 # One folder per component group.json lists, each holding a text, or no
 # tarball: the libraries above link all of them.
 python3 "$REPO_ROOT/scripts/licenses.py" check --group linux "$PREFIX/licenses"
@@ -157,6 +173,11 @@ if ! (cd "$stage" && python3 "$REPO_ROOT/scripts/symbols.py" id "${shipped[@]}")
   echo "every library the tarball ships needs a GNU build-id note (-Wl,--build-id)" >&2
   exit 1
 fi
+bash "$REPO_ROOT/scripts/check_demuxers.sh" "$stage/$libmpv_rel/libmpv.so"
+# A library that calls into libstdc++ without needing it loads anywhere and
+# fails at the first such call in a process that has not loaded libstdc++
+# itself; that fails here too.
+(cd "$stage" && bash "$SCRIPT_DIR/check-cxx-runtime.sh" "${shipped[@]}")
 pairs=()
 for library in "${shipped[@]}"; do
   objcopy --only-keep-debug "$stage/$library" "$debug/$(basename "$library")"

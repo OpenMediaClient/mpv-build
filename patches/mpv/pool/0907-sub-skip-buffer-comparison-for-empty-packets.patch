@@ -1,0 +1,17 @@
+sub: compare empty packets without dereferencing null buffers
+
+An empty subtitle packet can have a null buffer. Even with a zero
+length, passing it to memcmp violates that function's contract.
+
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -394,7 +394,7 @@
+     for (int n = sub->num_shown_pkts - 1; n >= 0; n--) {
+         struct demux_packet *kept = sub->shown_pkts[n];
+         if (kept->pts == pkt->pts && kept->len == pkt->len &&
+-            !memcmp(kept->buffer, pkt->buffer, pkt->len))
++            (!pkt->len || !memcmp(kept->buffer, pkt->buffer, pkt->len)))
+             return false;
+     }
+     return true;

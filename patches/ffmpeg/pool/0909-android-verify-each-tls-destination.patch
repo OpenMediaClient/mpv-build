@@ -1,0 +1,138 @@
+avformat/tls_openssl: consult Android trust policy at each handshake
+
+The AAR provides the platform chain check through the registered application
+context. Explicit CA bundles still use OpenSSL. A missing provider rejects
+only this TLS connection. No trust material is needed for local playback.
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -33,6 +33,117 @@
+ #include <openssl/err.h>
+ #include <openssl/x509v3.h>
+ 
++#if CONFIG_JNI
++#include "libavcodec/ffjni.h"
++#include "libavcodec/jni.h"
++
++/* A native TLS worker has no application class loader. The AAR already
++ * registers its application context for content URLs. Use that loader,
++ * and keep all references local to this one certificate evaluation. */
++static jclass tls_verifier_class(JNIEnv *env)
++{
++    jobject app = av_jni_get_android_app_ctx();
++    jclass cls;
++    jmethodID method;
++    jobject loader;
++    jstring name;
++
++    if (!app || !(cls = (*env)->GetObjectClass(env, app)))
++        return NULL;
++    method = (*env)->GetMethodID(env, cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
++    if (!method)
++        return NULL;
++    loader = (*env)->CallObjectMethod(env, app, method);
++    if ((*env)->ExceptionCheck(env) || !loader || !(cls = (*env)->GetObjectClass(env, loader)))
++        return NULL;
++    method = (*env)->GetMethodID(env, cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
++    if (!method || !(name = (*env)->NewStringUTF(env, "com.edde746.mpv.AndroidTls")))
++        return NULL;
++    cls = (*env)->CallObjectMethod(env, loader, method, name);
++    return (*env)->ExceptionCheck(env) ? NULL : cls;
++}
++
++static int set_der(JNIEnv *env, jobjectArray chain, int n, X509 *cert)
++{
++    unsigned char *der = NULL;
++    int len = i2d_X509(cert, &der);
++    jbyteArray bytes = len > 0 ? (*env)->NewByteArray(env, len) : NULL;
++    if (bytes)
++        (*env)->SetByteArrayRegion(env, bytes, 0, len, (const jbyte *)der);
++    OPENSSL_free(der);
++    if (!bytes || (*env)->ExceptionCheck(env))
++        return 0;
++    (*env)->SetObjectArrayElement(env, chain, n, bytes);
++    (*env)->DeleteLocalRef(env, bytes);
++    return !(*env)->ExceptionCheck(env);
++}
++
++static int verify_android_peer(X509_STORE_CTX *ctx, void *opaque)
++{
++    const char *host = opaque;
++    X509 *leaf = X509_STORE_CTX_get0_cert(ctx);
++    STACK_OF(X509) *peers = X509_STORE_CTX_get0_untrusted(ctx);
++    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
++    JNIEnv *env;
++    jclass verifier, bytes;
++    jmethodID verify;
++    jobjectArray chain;
++    jstring name;
++    int count = 1, ok = 0;
++
++    /* This callback replaces OpenSSL chain validation. Enforce the original
++     * identity constraint explicitly, including numeric verifyhost overrides. */
++    X509_STORE_CTX_set_error(ctx, X509_V_ERR_CERT_REJECTED);
++    if (!host || !*host || !leaf || !param)
++        return 0;
++    if (X509_VERIFY_PARAM_get0_host(param, 0)) {
++        if (X509_check_host(leaf, host, 0, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) != 1)
++            return 0;
++    } else {
++        char *ip = X509_VERIFY_PARAM_get1_ip_asc(param);
++        int matches = ip && X509_check_ip_asc(leaf, ip, 0) == 1;
++        OPENSSL_free(ip);
++        if (!matches)
++            return 0;
++    }
++
++    env = ff_jni_get_env(NULL);
++    if (!env)
++        return 0;
++    if ((*env)->PushLocalFrame(env, 16) < 0) {
++        (*env)->ExceptionClear(env);
++        return 0;
++    }
++    verifier = tls_verifier_class(env);
++    if (!verifier)
++        goto done;
++    verify = (*env)->GetStaticMethodID(env, verifier, "verify", "(Ljava/lang/String;[[B)Z");
++    if (!verify || !(name = (*env)->NewStringUTF(env, host)) ||
++        !(bytes = (*env)->FindClass(env, "[B")))
++        goto done;
++    for (int i = 0; i < sk_X509_num(peers); i++)
++        count += sk_X509_value(peers, i) != leaf;
++    chain = (*env)->NewObjectArray(env, count, bytes, NULL);
++    if (!chain || !set_der(env, chain, 0, leaf))
++        goto done;
++    for (int i = 0, n = 1; i < sk_X509_num(peers); i++) {
++        X509 *cert = sk_X509_value(peers, i);
++        if (cert != leaf && !set_der(env, chain, n++, cert))
++            goto done;
++    }
++    ok = (*env)->CallStaticBooleanMethod(env, verifier, verify, name, chain);
++done:
++    if ((*env)->ExceptionCheck(env)) {
++        (*env)->ExceptionClear(env);
++        ok = 0;
++    }
++    (*env)->PopLocalFrame(env, NULL);
++    if (ok)
++        X509_STORE_CTX_set_error(ctx, X509_V_OK);
++    return ok;
++}
++#endif
++
+ /**
+  * Returns a heap-allocated null-terminated string containing
+  * the PEM-encoded public key. Caller must free.
+@@ -944,6 +1055,10 @@
+ 
+     if (c->verify)
+         SSL_CTX_set_verify(p->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
++#if CONFIG_JNI
++    if (c->verify && !c->listen && !c->ca_file)
++        SSL_CTX_set_cert_verify_callback(p->ctx, verify_android_peer, c->host);
++#endif
+     p->ssl = SSL_new(p->ctx);
+     if (!p->ssl) {
+         av_log(h, AV_LOG_ERROR, "%s\n", openssl_get_error(p));

@@ -1,0 +1,25 @@
+avformat/tls_openssl: use the Windows ROOT store for verified clients
+
+Use the pinned OpenSSL's native store loader unless a caller provided
+a CA file. Keep peer and hostname checks in OpenSSL.
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -740,6 +740,16 @@
+     if (c->ca_file) {
+         if (!SSL_CTX_load_verify_locations(p->ctx, c->ca_file, NULL))
+             av_log(h, AV_LOG_ERROR, "SSL_CTX_load_verify_locations %s\n", openssl_get_error(p));
++#ifdef _WIN32
++    } else if (c->verify && !c->listen) {
++        /* OpenSSL 4's built-in loader consults the Windows ROOT store.
++         * A cross-compiled default directory belongs to the build host. */
++        if (!SSL_CTX_load_verify_store(p->ctx, "org.openssl.winstore:")) {
++            av_log(h, AV_LOG_ERROR, "Cannot open Windows trust store: %s\n",
++                   openssl_get_error(p));
++            return AVERROR_EXTERNAL;
++        }
++#endif
+     } else {
+         if (!SSL_CTX_set_default_verify_paths(p->ctx)) {
+             // Only log the failure but do not error out, as this is not fatal

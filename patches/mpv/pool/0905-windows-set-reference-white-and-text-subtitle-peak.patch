@@ -1,0 +1,14 @@
+libmpv: use the Win32 host defaults for text and SDR reference white
+
+diff --git a/etc/builtin.conf b/etc/builtin.conf
+--- a/etc/builtin.conf
++++ b/etc/builtin.conf
+@@ -23,6 +23,8 @@
+ config=no
+ sub-vsfilter-bidi-compat=yes
+ image-subs-hdr-peak=sdr
++sub-hdr-peak=sdr
++hdr-reference-white=203
+ idle=yes
+ terminal=no
+ input-terminal=no

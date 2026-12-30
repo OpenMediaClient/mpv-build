@@ -29,18 +29,21 @@ if [ -z "$image" ]; then
   exit 1
 fi
 
-# Everything the seven build steps and packaging need, and nothing for the
+# Everything the build steps and packaging need, and nothing for the
 # Flutter runner:
 #   toolchain      build-essential git curl ca-certificates python3 pkg-config
 #                  cmake meson ninja-build nasm autoconf automake libtool
 #                  xz-utils (ffmpeg tarball) zstd (packaging); nv-codec-headers
 #                  is header-only and needs nothing beyond make
-#   symbols        binutils (objcopy --only-keep-debug; build-essential pulls
-#                  it in, listed because package.sh calls it directly) zip
+#   symbols        binutils (objcopy --only-keep-debug, and nm for
+#                  check-cxx-runtime.sh; build-essential pulls it in, listed
+#                  because package.sh calls both directly) zip
 #                  (scripts/symbols.py pack writes the zip with it)
 #   libass         libfreetype-dev libfribidi-dev libharfbuzz-dev
 #                  libfontconfig-dev (host text stack; see toolchain/linux.txt)
 #   ffmpeg         libgnutls28-dev libva-dev
+#   wayland        libffi-dev libexpat1-dev (the libwayland and scanner
+#                  build.sh installs above the image's)
 #   mpv            libdisplay-info-dev libdrm-dev libwayland-dev
 #                  wayland-protocols libxkbcommon-dev libegl-dev libgl-dev
 #                  libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev
@@ -48,9 +51,10 @@ fi
 DEPS='
 build-essential git curl ca-certificates python3 pkg-config
 cmake meson ninja-build nasm autoconf automake libtool xz-utils zstd
-binutils zip
+binutils zip openssl
 libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev
 libgnutls28-dev libva-dev
+libffi-dev libexpat1-dev
 libdisplay-info-dev libdrm-dev libwayland-dev wayland-protocols
 libxkbcommon-dev libegl-dev libgl-dev libgbm-dev
 libasound2-dev libpulse-dev libpipewire-0.3-dev

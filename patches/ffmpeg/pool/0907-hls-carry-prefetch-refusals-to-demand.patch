@@ -1,0 +1,358 @@
+avformat/hls: carry HTTP refusals across speculative and shared reads
+
+Charge a prefetched Retry-After to the first demand with a budget.
+Remember the original response deadline across VOD renditions for the
+same URL and range, including when startup fails. Keep status and delay
+policy separate from the timestamp.
+
+diff --git a/libavformat/http.h b/libavformat/http.h
+--- a/libavformat/http.h
++++ b/libavformat/http.h
+@@ -78,6 +78,11 @@
+ /* A reused connection received an HTTP refusal, not a stale socket. */
+ #define FF_HTTP_REFUSED "http_refused"
+ 
++/* Earliest retry in monotonic microseconds, measured from the response. */
++#define FF_HTTP_RETRY_AT "http_retry_at"
++/* The status policy or maximum delay rules out retrying this response. */
++#define FF_HTTP_NO_RETRY "http_no_retry"
++
+ int ff_http_averror(int status_code, int default_averror);
+ 
+ const char* ff_http_get_new_location(URLContext *h);
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -152,6 +152,7 @@
+     uint64_t filesize_from_content_range;
+     int respect_retry_after;
+     unsigned int retry_after;
++    int64_t retry_after_at;
+     int reconnect_max_retries;
+     int reconnect_delay_total_max;
+     uint64_t initial_request_size;
+@@ -425,10 +426,9 @@
+ /* Both the inner open and the outer read retry the same outage. Select the
+  * wait after Retry-After, and never issue a request early to fit a deadline.
+  * Without a cap FFmpeg still accounts for completed sleeps only. */
+-static int wait_for_reconnect(URLContext *h, int delay, int64_t outage_start, int exhausted)
+-{
+-    HTTPContext *s = h->priv_data;
+-    int64_t wait = delay * 1000000LL;
++static int wait_for_reconnect(URLContext *h, int64_t wait, int64_t outage_start, int exhausted)
++{
++    HTTPContext *s = h->priv_data;
+     int64_t deadline = outage_start + s->reconnect_delay_total_max * 1000000LL;
+     int ret;
+ 
+@@ -559,6 +559,9 @@
+     s->http_code = 0;
+     s->retry_after = 0;
+     ret = http_open_cnx_internal(h, options);
++    /* Waiting can consume some or all of Retry-After before HLS sees it. */
++    s->retry_after_at = s->respect_retry_after && s->retry_after ?
++                        av_gettime_relative() + s->retry_after * 1000000LL : 0;
+     if (ret == AVERROR_EXIT)
+         goto fail;
+     if (ret < 0) {
+@@ -585,7 +588,7 @@
+ 
+         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s).\n",
+                s->willclose ? "reconnect" : "retry", off, reconnect_delay);
+-        ret = wait_for_reconnect(h, reconnect_delay, outage_start, ret);
++        ret = wait_for_reconnect(h, reconnect_delay * 1000000LL, outage_start, ret);
+         if (ret < 0)
+             goto fail;
+         reconnect_delay_total += reconnect_delay;
+@@ -659,6 +662,56 @@
+     if (ret < 0)
+         return ret;
+     return ff_http_averror(s->http_code, AVERROR(EIO));
++}
++
++static int64_t take_retry_at(AVDictionary **opts)
++{
++    const AVDictionaryEntry *e = opts ? av_dict_get(*opts, FF_HTTP_RETRY_AT, NULL, 0) : NULL;
++    if (!e)
++        return 0;
++    int64_t at = strtoll(e->value, NULL, 10);
++    av_dict_set(opts, FF_HTTP_RETRY_AT, NULL, 0);
++    return at;
++}
++
++/* Prefetch must not block the current segment. Return the refusal to
++ * HLS and charge any remaining Retry-After to the on-demand budget. */
++static int open_request(URLContext *h, AVDictionary **options, AVDictionary **result,
++                        int skip_retries, int64_t retry_at)
++{
++    HTTPContext *s = h->priv_data;
++    int64_t start = retry_at > 0 ? av_gettime_relative() : 0;
++    int ret;
++    if (retry_at > start) {
++        /* A sibling already spent the outage budget. Neither wait a
++         * second time nor issue a request before Retry-After permits. */
++        ret = skip_retries ? AVERROR(EIO) :
++              wait_for_reconnect(h, retry_at - start, start, AVERROR(EIO));
++        if (ret < 0) {
++            if (result && ret != AVERROR_EXIT)
++                av_dict_set(result, FF_HTTP_SERVER_FAILED, "1", 0);
++            return ret;
++        }
++    }
++    ret = http_open_cnx(h, options, 0, start, skip_retries);
++    if (ret < 0 && ret != AVERROR_EXIT && result) {
++        int retryable = http_should_reconnect(s, ret);
++        if (retryable)
++            av_dict_set(result, FF_HTTP_SERVER_FAILED, "1", 0);
++        if (s->http_code >= 400) {
++            av_dict_set(result, FF_HTTP_REFUSED, "1", 0);
++            /* A status policy or a Retry-After refusal applies on demand
++             * too. Without either, retain HLS's ordinary first demand
++             * request for a nonterminal speculative failure. */
++            if (s->retry_after_at)
++                av_dict_set_int(result, FF_HTTP_RETRY_AT, s->retry_after_at, 0);
++            if ((!retryable && (is_final_http_error(s, ret) || s->reconnect_on_http_error ||
++                                s->retry_after_at)) ||
++                (s->retry_after_at && s->retry_after > s->reconnect_delay_max))
++                av_dict_set(result, FF_HTTP_NO_RETRY, "1", 0);
++        }
++    }
++    return ret;
+ }
+ 
+ int ff_http_do_new_request(URLContext *h, const char *uri) {
+@@ -729,13 +782,8 @@
+         return ret;
+ 
+     av_log(s, AV_LOG_INFO, "Opening \'%s\' for %s\n", uri, h->flags & AVIO_FLAG_WRITE ? "writing" : "reading");
+-    ret = http_open_cnx(h, &options, 0, 0, take_skip_open_retries(opts));
+-    if (ret < 0 && ret != AVERROR_EXIT && opts) {
+-        if (http_should_reconnect(s, ret))
+-            av_dict_set(opts, FF_HTTP_SERVER_FAILED, "1", 0);
+-        if (s->http_code >= 400)
+-            av_dict_set(opts, FF_HTTP_REFUSED, "1", 0);
+-    }
++    int64_t retry_at = take_retry_at(opts);
++    ret = open_request(h, &options, opts, take_skip_open_retries(opts), retry_at);
+     av_dict_free(&options);
+     return ret;
+ }
+@@ -922,6 +970,7 @@
+ {
+     HTTPContext *s = h->priv_data;
+     int skip_retries = take_skip_open_retries(options);
++    int64_t retry_at = take_retry_at(options);
+     int ret;
+ 
+     if( s->seekable == 1 )
+@@ -965,9 +1014,7 @@
+     if (s->listen) {
+         return http_listen(h, uri, flags, options);
+     }
+-    ret = http_open_cnx(h, options, 0, 0, skip_retries);
+-    if (ret < 0 && ret != AVERROR_EXIT && options && http_should_reconnect(s, ret))
+-        av_dict_set(options, FF_HTTP_SERVER_FAILED, "1", 0);
++    ret = open_request(h, options, options, skip_retries, retry_at);
+ bail_out:
+     if (ret < 0) {
+         av_dict_free(&s->chained_options);
+@@ -2362,7 +2409,7 @@
+ 
+         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s), error=%s.\n", s->willclose ? "reconnect" : "retry",
+                s->off, reconnect_delay, av_err2str(read_ret));
+-        err = wait_for_reconnect(h, reconnect_delay, outage_start, AVERROR(EIO));
++        err = wait_for_reconnect(h, reconnect_delay * 1000000LL, outage_start, AVERROR(EIO));
+         if (err < 0)
+             return err;
+         reconnect_delay_total += reconnect_delay;
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -100,6 +100,12 @@
+     uint8_t iv[16];
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
++    /* Linked only while a finished playlist's Retry-After is outstanding. */
++    struct segment *next_refused;
++    int64_t retry_at;
++    int retry_error;
++    int retry_terminal;
++    int retry_server_failed;
+ };
+ 
+ struct rendition;
+@@ -125,6 +131,8 @@
+     /* One successful, unconsumed VOD probe for this rendition. */
+     AVIOContext *probe_input;
+     struct segment *probe_segment;
++    int64_t next_retry_at;
++    int next_error;
+     AVFormatContext *parent;
+     int index;
+     AVFormatContext *ctx;
+@@ -262,6 +270,7 @@
+     int seg_max_retry;
+     int server_failed; /* the last open failed as the reconnect options retry */
+     int server_away;   /* a playlist gave up: all end here, until a seek */
++    struct segment *refused;
+     AVIOContext *playlist_pb;
+     HLSCryptoContext  crypto_ctx;
+ } HLSContext;
+@@ -727,8 +736,13 @@
+            !av_dict_get(options, FF_HTTP_REFUSED, NULL, 0);
+ }
+ 
++struct open_refusal {
++    int64_t retry_at;
++    int terminal;
++};
++
+ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
+-                    AVDictionary **opts, AVDictionary *opts2, int *is_http_out)
++                    AVDictionary **opts, AVDictionary *opts2, int *is_http_out, struct open_refusal *refusal)
+ {
+     HLSContext *c = s->priv_data;
+     AVDictionary *tmp = NULL;
+@@ -808,6 +822,11 @@
+             av_dict_set(opts, "cookies", new_cookies, AV_DICT_DONT_STRDUP_VAL);
+     }
+ 
++    if (refusal && ret < 0) {
++        const AVDictionaryEntry *e = av_dict_get(tmp, FF_HTTP_RETRY_AT, NULL, 0);
++        refusal->retry_at = e ? strtoll(e->value, NULL, 10) : 0;
++        refusal->terminal = !!av_dict_get(tmp, FF_HTTP_NO_RETRY, NULL, 0);
++    }
+     record_server_failure(c, ret, tmp, retries);
+ 
+     av_dict_free(&tmp);
+@@ -922,7 +941,7 @@
+         if (pls && pls->no_retries)
+             av_dict_set(&opts, FF_HTTP_SKIP_OPEN_RETRIES, "1", 0);
+ 
+-        ret = open_url(c->ctx, &in, url, &opts, NULL, NULL);
++        ret = open_url(c->ctx, &in, url, &opts, NULL, NULL, NULL);
+         av_dict_free(&opts);
+         if (ret < 0)
+             return ret;
+@@ -1485,7 +1504,7 @@
+ 
+     if (pls->no_retries)
+         av_dict_set(&opts, FF_HTTP_SKIP_OPEN_RETRIES, "1", 0);
+-    ret = open_url(pls->parent, &pb, seg->key, &c->avio_opts, opts, NULL);
++    ret = open_url(pls->parent, &pb, seg->key, &c->avio_opts, opts, NULL, NULL);
+     av_dict_free(&opts);
+     if (ret < 0) {
+         av_log(pls->parent, AV_LOG_ERROR, "Unable to open key file %s, %s\n",
+@@ -1518,6 +1537,26 @@
+     return x->url_offset == y->url_offset && x->size == y->size && !strcmp(x->url, y->url);
+ }
+ 
++/* Finished playlists keep their segments until close. Only walk outstanding
++ * refusals, even for long VODs or renditions with different segment indices. */
++static struct segment *pending_refusal(HLSContext *c, const struct segment *seg)
++{
++    struct segment **p = &c->refused;
++    int64_t now = av_gettime_relative();
++
++    while (*p) {
++        struct segment *item = *p;
++        if (item->retry_at <= now) {
++            *p = item->next_refused;
++        } else if (same_resource(item, seg)) {
++            return item;
++        } else {
++            p = &item->next_refused;
++        }
++    }
++    return NULL;
++}
++
+ static int open_input(HLSContext *c, struct playlist *pls, struct segment *seg, AVIOContext **in)
+ {
+     AVDictionary *opts = NULL;
+@@ -1573,13 +1612,53 @@
+         av_dict_set(&opts, "key", key, 0);
+         av_dict_set(&opts, "iv", iv, 0);
+ 
+-        ret = open_url(pls->parent, in, url, &c->avio_opts, opts, &is_http);
++        ret = open_url(pls->parent, in, url, &c->avio_opts, opts, &is_http, NULL);
+         if (ret < 0) {
+             goto cleanup;
+         }
+         ret = 0;
+     } else {
+-        ret = open_url(pls->parent, in, seg->url, &c->avio_opts, opts, &is_http);
++        struct open_refusal refusal = {0};
++        struct segment *pending = pls->finished && c->refused ? pending_refusal(c, seg) : NULL;
++        int prefetch = in == &pls->input_next;
++        int demand = in == &pls->input && seg == current_segment(pls);
++        int64_t retry_at = demand && pls->input_next_requested ? pls->next_retry_at : 0;
++
++        if (retry_at < 0) {
++            ff_format_io_close(pls->parent, in);
++            ret = pls->next_error;
++            goto cleanup;
++        }
++        /* A speculative request must never sleep. Only a demand with
++         * budget remaining may wait for the shared deadline. */
++        if (pending && (prefetch || pls->no_retries || pending->retry_terminal)) {
++            ff_format_io_close(pls->parent, in);
++            ret = pending->retry_error;
++            c->server_failed = pending->retry_server_failed;
++        } else {
++            if (pending)
++                retry_at = pending->retry_at;
++            if (retry_at)
++                av_dict_set_int(&opts, FF_HTTP_RETRY_AT, retry_at, 0);
++            ret = open_url(pls->parent, in, seg->url, &c->avio_opts, opts, &is_http, &refusal);
++            if (prefetch)
++                pls->next_retry_at = refusal.terminal ? -1 : refusal.retry_at;
++            if (pls->finished && refusal.retry_at) {
++                /* A new response can replace a deadline we just waited for. */
++                if (!pending) {
++                    pending = seg;
++                    pending->next_refused = c->refused;
++                    c->refused = pending;
++                }
++                pending->retry_at = refusal.retry_at;
++                pending->retry_error = ret;
++                pending->retry_terminal = refusal.terminal;
++                pending->retry_server_failed = c->server_failed;
++            }
++        }
++        if (ret < 0 && pending && pending->retry_at > av_gettime_relative() &&
++            c->server_failed && pls->opened_seq_no < 0 && demand)
++            pls->gave_up = 1;
+     }
+ 
+     /* Seek to the requested position. If this was a HTTP request, the offset
+@@ -1884,8 +1963,8 @@
+             v->input_next_requested = 0;
+             ret = 0;
+         } else {
++            ret = open_input(c, v, seg, &v->input);
+             v->input_next_requested = 0;
+-            ret = open_input(c, v, seg, &v->input);
+         }
+         if (ret < 0) {
+             if (ff_check_interrupt(c->interrupt_callback))
+@@ -1897,6 +1976,8 @@
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",
+                    v->cur_seq_no,
+                    v->index);
++            if (v->gave_up)
++                return ret;
+             if (segment_retries >= c->seg_max_retry) {
+                 av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d failed too many times, skipping\n",
+                        v->cur_seq_no,
+@@ -1984,8 +2065,10 @@
+     seg = next_segment(v);
+     if (c->http_multiple == 1 && !v->input_next_requested &&
+         seg && seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
++        v->next_retry_at = 0;
+         ret = open_input(c, v, seg, &v->input_next);
+         if (ret < 0) {
++            v->next_error = ret;
+             if (ff_check_interrupt(c->interrupt_callback))
+                 return AVERROR_EXIT;
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",

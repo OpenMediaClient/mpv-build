@@ -1,0 +1,115 @@
+avformat/hls: let HTTP handle retries once, including on reused sockets
+
+Keep Retry-After, terminal errors and the outage deadline on the request
+that received them. Only reopen on an unhandled reuse failure. Prefetch
+and probes retain their single-attempt flag.
+
+diff --git a/libavformat/http.h b/libavformat/http.h
+--- a/libavformat/http.h
++++ b/libavformat/http.h
+@@ -75,6 +75,9 @@
+  */
+ #define FF_HTTP_SERVER_FAILED "http_server_failed"
+ 
++/* A reused connection received an HTTP refusal, not a stale socket. */
++#define FF_HTTP_REFUSED "http_refused"
++
+ int ff_http_averror(int status_code, int default_averror);
+ 
+ const char* ff_http_get_new_location(URLContext *h);
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -730,6 +730,12 @@
+ 
+     av_log(s, AV_LOG_INFO, "Opening \'%s\' for %s\n", uri, h->flags & AVIO_FLAG_WRITE ? "writing" : "reading");
+     ret = http_open_cnx(h, &options, 0, 0, take_skip_open_retries(opts));
++    if (ret < 0 && ret != AVERROR_EXIT && opts) {
++        if (http_should_reconnect(s, ret))
++            av_dict_set(opts, FF_HTTP_SERVER_FAILED, "1", 0);
++        if (s->http_code >= 400)
++            av_dict_set(opts, FF_HTTP_REFUSED, "1", 0);
++    }
+     av_dict_free(&options);
+     return ret;
+ }
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -699,6 +699,24 @@
+ #endif
+ }
+ 
++static void record_server_failure(HLSContext *c, int ret, AVDictionary *options, int retries)
++{
++    c->server_failed = ret < 0 && av_dict_get(options, FF_HTTP_SERVER_FAILED, NULL, 0);
++    if (c->server_failed && retries) {
++        /* This request waited for the server, for all playlists. */
++        for (int i = 0; i < c->n_playlists; i++)
++            c->playlists[i]->no_retries = 1;
++    }
++}
++
++/* A fresh connection only helps if reuse failed before a response and
++ * the protocol has not already handled the outage. */
++static int retry_fresh(AVDictionary *options)
++{
++    return !av_dict_get(options, FF_HTTP_SERVER_FAILED, NULL, 0) &&
++           !av_dict_get(options, FF_HTTP_REFUSED, NULL, 0);
++}
++
+ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
+                     AVDictionary **opts, AVDictionary *opts2, int *is_http_out)
+ {
+@@ -752,13 +770,11 @@
+     retries = !av_dict_get(tmp, FF_HTTP_SKIP_OPEN_RETRIES, NULL, 0);
+ 
+     if (is_http && c->http_persistent && *pb) {
+-        /* The new connection that follows a failure does the retries. */
+-        av_dict_set(&tmp, FF_HTTP_SKIP_OPEN_RETRIES, "1", 0);
+         ret = open_url_keepalive(c->ctx, pb, url, &tmp);
+         if (ret == AVERROR_EXIT) {
+             av_dict_free(&tmp);
+             return ret;
+-        } else if (ret < 0) {
++        } else if (ret < 0 && retry_fresh(tmp)) {
+             if (ret != AVERROR_EOF)
+                 av_log(s, AV_LOG_WARNING,
+                     "keepalive request failed for '%s' with error: '%s' when opening url, retrying with new connection\n",
+@@ -782,12 +798,7 @@
+             av_dict_set(opts, "cookies", new_cookies, AV_DICT_DONT_STRDUP_VAL);
+     }
+ 
+-    c->server_failed = ret < 0 && av_dict_get(tmp, FF_HTTP_SERVER_FAILED, NULL, 0);
+-    if (c->server_failed && retries) {
+-        /* This request waited for the server, for all playlists. */
+-        for (int i = 0; i < c->n_playlists; i++)
+-            c->playlists[i]->no_retries = 1;
+-    }
++    record_server_failure(c, ret, tmp, retries);
+ 
+     av_dict_free(&tmp);
+ 
+@@ -873,13 +884,17 @@
+     if (is_http && !in && c->http_persistent && c->playlist_pb) {
+         AVDictionary *opts = NULL;
+         in = c->playlist_pb;
+-        /* As in open_url(), the new connection does the retries. */
+-        av_dict_set(&opts, FF_HTTP_SKIP_OPEN_RETRIES, "1", 0);
++        int retries = !pls || !pls->no_retries;
++        if (!retries)
++            av_dict_set(&opts, FF_HTTP_SKIP_OPEN_RETRIES, "1", 0);
+         ret = open_url_keepalive(c->ctx, &c->playlist_pb, url, &opts);
++        if (ret == AVERROR_EXIT || (ret < 0 && !retry_fresh(opts))) {
++            record_server_failure(c, ret, opts, retries);
++            av_dict_free(&opts);
++            return ret;
++        }
+         av_dict_free(&opts);
+-        if (ret == AVERROR_EXIT) {
+-            return ret;
+-        } else if (ret < 0) {
++        if (ret < 0) {
+             if (ret != AVERROR_EOF)
+                 av_log(c->ctx, AV_LOG_WARNING,
+                     "keepalive request failed for '%s' with error: '%s' when parsing playlist\n",

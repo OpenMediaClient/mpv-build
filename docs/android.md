@@ -1,14 +1,12 @@
 # Android
 
 The android group publishes two things, each to the release of the publish run
-that built it (`binaries-<first 12 hex of the commit>`; assets published before
-per-run releases stay in
-[`binaries-android`](https://github.com/edde746/mpv-build/releases/tag/binaries-android)):
+that built it (`binaries-<first 12 hex of the commit>`).
 
 - `libmpv-android-<key>-<abi>.tar.gz`, one per ABI (`arm64-v8a`,
   `armeabi-v7a`, `x86`, `x86_64`): libmpv, FFmpeg and their dependencies,
   built for API 25 with the NDK pinned in `toolchain/android.txt`.
-- `mpv-android-<key>.aar`: the Android library both apps play through. It packs
+- `mpv-android-<key>.aar`: the Android library Plezy uses. It packs
   the four tarballs' native libraries with the JNI glue and its Kotlin API.
 
 Both are defined in `platforms/android/group.json` and recorded under
@@ -69,13 +67,21 @@ the licence texts of everything linked in
 ([Licence texts](../README.md#licence-texts)); the tarballs carry the same
 tree as `licenses/`.
 
+### Matching FFmpeg headers
+
+For the Media3 JNI adapter, `versions.json` records the FFmpeg source tag
+and the matching GitHub archive under `components.ffmpeg.androidHeaders`.
+Verify that archive against its `sha256` before extracting headers. Update
+both fields when the FFmpeg tag changes. These headers are build inputs
+for consumers and are omitted from the AAR.
+
 ### API
 
 One `MpvPlayer` per native session:
 
 ```kotlin
 val player = MpvPlayer.create(context, listener, hookTimeoutMillis = 3_000) {
-    setOption("vo", "gpu")            // pre-init options; create() sets none of its own
+    setOption("vo", "gpu")
 }
 player.observeProperty("pause", PropertyFormat.Flag)
 player.command("loadfile", url)       // the playlist entry id, or null
@@ -83,6 +89,22 @@ player.attachSurfaces(videoSurface, osdSurface, videoGeneration, osdGeneration)
 player.close()
 ```
 
+- For verified HTTPS, OpenSSL checks the peer's DNS name or IP address.
+  The AAR passes its certificate chain and host to Android's
+  `X509TrustManagerExtensions` for each connection, including redirects
+  and nested media. The application's network security configuration
+  determines which issuers each host may use. If the verifier is unavailable
+  the connection fails. Starting the player and reading local media need
+  no trust-store access or writable certificate cache. An explicit
+  `tls-ca-file` selects OpenSSL verification with that bundle for all hosts.
+  Keep the AAR and native libraries on the same revision.
+- On Android TV, `MpvPlayer.create` sets MediaCodec subtitle defaults before
+  running the caller’s configuration block. Amlogic and MediaTek TVs delay
+  the subtitle plane by one refresh. MediaTek skips repeated presentation
+  of an unchanged plane. Amlogic retains it to avoid judder. Sony TVs and
+  non-Amazon Amlogic TVs use transparent letterbox bars. The block can
+  override `vo-mediacodec-osd-vsync-delay`, `vo-mediacodec-osd-repeat` and
+  `vo-mediacodec-letterbox-fill` individually.
 - Every call blocks. Run them off the main thread; `create`,
   `attachSurfaces`, `observeProperty`, `setLogLevel` and `close` refuse it.
 - `MpvPlayer.Listener` receives `onPropertyChange`, `onEvent` and `onHook` on
@@ -99,15 +121,38 @@ player.close()
   handoff, so the glue and libmpv must come from the same commit. A retirement
   that times out quarantines the old producer instead of releasing resources it
   may still use.
-- mpv's builtin Lua scripts stay unloaded: the `[libmpv]` profile that
-  `mpv_create` applies sets `load-stats-overlay`, `load-console`,
-  `load-auto-profiles`, `load-select`, `load-positioning`, `load-commands` and
-  `load-context-menu` to `no` on Android (mpv patch 0152), as upstream's does
-  for `osc`. Each loaded script is a Lua state on its own thread, and the first
-  `loadfile` waits for all of them. An option set back to `yes`, in `create`'s
-  block or later, loads its script; `ytdl` keeps mpv's default.
+- Hosts that track explicit mpv settings can use
+  `GpuVoPolicy.cheapRenderOptions(explicitOptions)` to select the single-pass
+  GL defaults. Pass the user-configured option names, including explicit
+  values equal to the default. The existing `CHEAP_RENDER_OPTIONS` map
+  leaves the three scaling switches alone.
+- After choosing decoder options, call `GpuVoPolicy.needsP5Plane` and
+  pass the result to `targetFor(reasons, p5NeedsPlane)`. This suppresses
+  optional effects while a native Dolby Vision Profile 5 decoder needs
+  the video plane. Keep the reasons for the next file and finish attaching
+  the chosen surface before continuing the decoder hook.
+- For a cropped picture, pass the visible bounds and a validated
+  `VideoRectPolicy.PictureCrop` to `frameRect` for the full decoder
+  surface and `uncoveredRect` for the OSD opening. On devices with
+  transparent bars, `cropLetterboxFill` enables opaque masking only
+  for cropped SDR output.
+- `frame-drop-count` with `vo=mediacodec` counts the frames shown late and the
+  frames the display held too long, since the last start or seek. The second
+  kind comes from the decoder's reports. A synchronous Java decoder
+  (`ndk_codec=0` without `async=1`, or where the codec refused it; Plezy's
+  default on Android 11 and below) gives none, because they would stop it
+  whenever ART's collector processes references. There the count holds the late
+  frames alone, so it is a lower bound, and the verbose log's `video-present`
+  line says `source=off:sync` and `missed=unknown`. While no late frame is
+  known the property is unavailable instead of 0; so it is with any decoder
+  until its first frame.
+- mpv loads its builtin Lua scripts unless `create`'s block sets
+  `load-stats-overlay`, `load-console`, `load-auto-profiles`, `load-select`,
+  `load-positioning`, `load-commands` and `load-context-menu` to `no`, as
+  Plezy does. Each loaded script is a Lua state on its own thread,
+  and the first `loadfile` waits for all of them.
 
-Playback helpers both apps share, also in `com.edde746.mpv`:
+Playback helpers in `com.edde746.mpv`:
 
 | Class | What it does |
 | --- | --- |
@@ -128,7 +173,7 @@ recorded beside the tarballs, with one debug-symbols zip per ABI (see
 ```json
 "mpv-android": {
   "key": "<key>", "asset": "mpv-android-<key>.aar", "checksum": "<sha256>",
-  "assetBase": "https://github.com/edde746/mpv-build/releases/download/binaries-<commit>",
+  "assetBase": "https://github.com/OpenMediaClient/mpv-build/releases/download/binaries-<commit>",
   "symbols": {
     "arm64-v8a": {"asset": "mpv-android-<key>-arm64-v8a-symbols.zip", "checksum": "<sha256>",
                   "assetBase": "<the same release>"},

@@ -24,9 +24,11 @@ jobs:
         run: python3 scripts/patches.py check
 
       # test_audiotrack_truehd.sh encodes its TrueHD fixtures with the host
-      # ffmpeg's truehd encoder and spdif muxer.
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # ffmpeg's truehd encoder and spdif muxer; test_tls_numeric_host.sh and
+      # test_seek_interrupt.sh build FFmpeg's OpenSSL backend against libssl-dev,
+      # test_hls_persistent.sh its DASH demuxer against libxml2-dev.
+      - name: Install ffmpeg and the headers of OpenSSL and libxml2
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libssl-dev libxml2-dev
 
       - name: Test patch framework
         run: bash scripts/test_patches.sh
@@ -45,10 +47,25 @@ jobs:
       - name: Test windows package pinning
         run: python3 platforms/windows/test_pin_packages.py
 
-      # The linux driver has no other runner. The harness needs only bash, git
-      # and python3 (every build tool is stubbed and JOBS=1 keeps nproc out of
-      # it), and it is the only gate on the mpv/ffmpeg configure flags whose
-      # loss still compiles, links and plays -- just degraded.
+      - name: Test licence rules
+        run: python3 scripts/test_licenses.py
+
+      # pin_packages.py over the real winbuild checkout at its pin, as build.sh
+      # runs it: it fails when a package there is still on a branch or other
+      # moving name (a winbuild bump that adds one, or a lock entry it lost).
+      - name: Check every windows package is pinned
+        run: |
+          read -r url commit < <(python3 platforms/windows/pin_packages.py --print-winbuild-pin)
+          git init -q "$RUNNER_TEMP/winbuild"
+          git -C "$RUNNER_TEMP/winbuild" fetch -q --depth 1 "$url" "$commit"
+          git -C "$RUNNER_TEMP/winbuild" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          python3 platforms/windows/pin_packages.py --winbuild "$RUNNER_TEMP/winbuild"
+
+      # The linux driver has no other runner. The build plan needs only bash,
+      # git and python3 (every build tool is stubbed and JOBS=1 keeps nproc out
+      # of it), and it is the only gate on the mpv/ffmpeg configure flags whose
+      # loss still compiles, links and plays -- just degraded. The runner's cc
+      # and nm also put package.sh's C++ runtime check through a real link.
       - name: Test linux build plan
         run: bash platforms/linux/test.sh
 
@@ -113,11 +130,15 @@ jobs:
               fetch(component, group, dest)
               checked += 1
               if component == 'mpv':
-                subprocess.run(['bash', 'scripts/test_player_video_restart.sh', str(dest)], check=True)
-                subprocess.run(['bash', 'scripts/test_ass_pixel_ids.sh', str(dest)], check=True)
-                subprocess.run(['bash', 'scripts/test_sd_ass_seen_packets.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_raw_input_bytes.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_ivtc_timing.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_ao_drain.sh', str(dest)], check=True)
+              if component == 'mpv' and group != 'android':
+                subprocess.run(['bash', 'scripts/test_vd_hwdec_fallback.sh', str(dest)], check=True)
+              if component == 'mpv' and group in ('linux', 'windows'):
+                subprocess.run(['bash', 'scripts/test_audio_dts_core_fallback.sh', str(dest)], check=True)
               if component == 'mpv' and group == 'apple':
+                subprocess.run(['bash', 'scripts/test_ass_pixel_ids.sh', str(dest)], check=True)
                 # The player's half of the passthrough fallback: plain C, no
                 # Apple frameworks.
                 subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)
@@ -131,13 +152,30 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_lavc_busy_policy.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_player_queue_frames.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_audio_reload_held_frame.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_android_hdr_surface_metadata.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_gpu_padded_buffer.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_player_release_held_frame.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_refresh.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_mkv_defer_tags.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_demux_mkv_bisect.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_demux_programs.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_demux_hls_master.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_sub_rtl_order.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_sub_redecode.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_sd_ass_resize.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_av_log_routing.sh', str(dest)], check=True)
                 # The oracle decoders build from the ffmpeg/android tree
                 # checked above ('ffmpeg' sorts before 'mpv').
                 subprocess.run(['bash', 'scripts/test_demux_codec_profile.sh', str(dest),
+                                str(work / 'ffmpeg-android')], check=True)
+                subprocess.run(['bash', 'scripts/test_codec_params_color.sh', str(dest),
+                                str(work / 'ffmpeg-android')], check=True)
+                # pgssubdec's palettes and what mpv makes of them.
+                subprocess.run(['bash', 'scripts/test_pgs_palette.sh',
+                                str(work / 'ffmpeg-android'), str(dest)], check=True)
+                # mpv's stream layer over FFmpeg's http, against a server
+                # that stalls and goes away.
+                subprocess.run(['bash', 'scripts/test_seek_interrupt.sh', str(dest),
                                 str(work / 'ffmpeg-android')], check=True)
                 # mpv's decoder filter driving FFmpeg's MediaCodec decoder:
                 # both android trees.
@@ -147,21 +185,27 @@ jobs:
                 # patched mpv and FFmpeg headers of both android trees.
                 subprocess.run(['bash', 'scripts/test_android_glue.sh', str(dest),
                                 str(work / 'ffmpeg-android')], check=True)
+              if component == 'ffmpeg' and group == 'apple':
+                # Plain C against a VideoToolbox stand-in.
+                subprocess.run(['bash', 'scripts/test_videotoolbox_dovi.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_ffmpeg_deny.sh', str(dest)], check=True)
               if component == 'ffmpeg' and group == 'android':
                 subprocess.run(['bash', 'scripts/test_mediacodec_input.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_eos.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_flush.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_error.sh', str(dest)], check=True)
-                subprocess.run(['bash', 'scripts/test_mediacodec_crop.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_hdr.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_mediacodec_configure.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_mediacodec_surface.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_rendered.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_rate.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_shed.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_mediacodec_reorder.sh', str(dest)], check=True)
-                subprocess.run(['bash', 'scripts/test_pgs_palette.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_spdif_truehd_branch.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_tcp_family_lookup.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_http_persistent.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_hls_persistent.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_tls_numeric_host.sh', str(dest)], check=True)
 
           if checked == 0:
             raise SystemExit('no (component, group) series resolved; expected at least mpv/apple')
@@ -246,6 +290,29 @@ jobs:
       # A real AVPlayer in a process that never services the main queue.
       - name: Test AVFoundation passthrough fallback
         run: bash scripts/test_ao_avfoundation_fallback.sh
+
+      # A real, muted AVSampleBufferAudioRenderer; nothing waits for a clock.
+      - name: Test AVFoundation PCM clock
+        run: bash scripts/test_ao_avfoundation_pcm_clock.sh
+
+      # A real RemoteIO unit (Mac Catalyst) whose channel layout query fails.
+      - name: Test AudioUnit without a channel layout
+        run: bash scripts/test_ao_audiounit_no_layout.sh
+
+      # Real CoreVideo buffers and CoreMedia format descriptions.
+      - name: Test static HDR10 metadata
+        run: bash scripts/test_avf_hdr10_static.sh
+
+      - name: Test the state of the subtitle layer
+        run: bash scripts/test_avf_osd_state.sh
+
+      # Real CoreVideo buffers.
+      - name: Test subtitles in picture in picture frames
+        run: bash scripts/test_avf_pip_composite.sh
+
+      # Real CoreVideo buffers through a VideoToolbox rotation session.
+      - name: Test hardware frame rotation
+        run: bash scripts/test_vt_rotate.sh
 
       # The Swift side exactly as libmpv's tvOS slice compiles it, against the
       # pinned SpatialAudioBridge; only the Rust core is left to publish.

@@ -90,6 +90,35 @@ with tempfile.TemporaryDirectory() as tmp:
     run(tmp, "resolve", "widget", "macos", expect=1)
     print("resolve honors series order")
 
+# 1b. resolve: a platform that pins a source of its own (a commit or sha256 in
+# overrides.<platform> other than the base's) resolves its own series alone,
+# because series.common is written against the base pin's tree.
+with tempfile.TemporaryDirectory() as tmp:
+    make_tree(tmp)
+    def pin(overrides):
+        (Path(tmp) / "versions.json").write_text(json.dumps({"components": {"widget": {
+            "kind": "git", "version": "1", "url": "https://stub.invalid/widget",
+            "ref": "v1", "commit": "a" * 40, "overrides": overrides,
+        }}}), encoding="utf-8")
+    pin({"apple": {"ref": "b" * 40, "commit": "b" * 40}})
+    result = run(tmp, "resolve", "widget", "apple")
+    check(
+        result.stdout.split() == ["0002-zeta.patch", "0003-alpha.patch"],
+        f"a platform pinning its own commit must resolve its own series alone; got {result.stdout.split()}",
+    )
+    result = run(tmp, "resolve", "widget", "android")
+    check(
+        result.stdout.split() == ["0001-common.patch"],
+        "another platform's own pin must not take series.common from this one",
+    )
+    pin({"apple": {"version": "1-relabelled", "commit": "a" * 40}})
+    result = run(tmp, "resolve", "widget", "apple")
+    check(
+        result.stdout.split() == ["0001-common.patch", "0002-zeta.patch", "0003-alpha.patch"],
+        f"an override of the base commit itself keeps series.common; got {result.stdout.split()}",
+    )
+    print("resolve gives a platform with its own pin its own series alone")
+
 # 2. check: pass on a clean tree, fail on each contract violation.
 with tempfile.TemporaryDirectory() as tmp:
     component = make_tree(tmp)
@@ -223,6 +252,95 @@ with tempfile.TemporaryDirectory() as tmp:
     manifest.write_text(json.dumps({"components": {"widget": pin}}))
     run(sandbox, "fetch-pinned", "widget", "apple", str(sandbox / "mismatch"), expect=1)
     print("fetch-pinned accepts untagged commits and rejects a mismatched pin")
+
+# The Swift driver's version and source must follow the same override. Use
+# this checkout's existing commit as the local remote, including in shallow CI.
+with tempfile.TemporaryDirectory() as tmp:
+    sandbox = Path(tmp)
+    scripts = sandbox / "scripts"
+    scripts.mkdir()
+    for name in ("apple_sources.py", "patches.py"):
+        shutil.copy2(root / "scripts" / name, scripts / name)
+    driver = [sys.executable, str(scripts / "apple_sources.py")]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    override = {"version": "apple", "commit": commit, "ref": commit}
+    pin = {"kind": "git", "version": "base", "url": root.as_uri(), "commit": "0" * 40,
+           "platforms": ["apple"], "overrides": {"apple": override}}
+    manifest = sandbox / "versions.json"
+    manifest.write_text(json.dumps({"components": {"mpv": pin}}))
+    pins = json.loads(subprocess.check_output([*driver, "pins"], cwd=sandbox))
+    check(pins["mpv"] == {"version": "apple", "commit": commit}, "Swift sees the Apple version and commit")
+    component = sandbox / "patches/mpv"
+    (component / "pool").mkdir(parents=True)
+    (component / "series.common").write_text("must-be-skipped.patch\n")
+    (component / "series.apple").write_text("apple.patch\n")
+    (component / "pool/apple.patch").write_text(
+        "--- /dev/null\n+++ b/apple-fixture.txt\n@@ -0,0 +1 @@\n+applied\n"
+    )
+    command = [*driver, "source", "libmpv"]
+    subprocess.run(command, cwd=sandbox, check=True)
+    source = sandbox / "dist/libmpv-apple"
+    check((source / "apple-fixture.txt").read_text() == "applied\n", "only the Apple series is applied")
+
+    for damage in ("deleted", "overwritten"):
+        fixture = source / "apple-fixture.txt"
+        if damage == "deleted":
+            fixture.unlink()
+        else:
+            fixture.write_text("changed\n")
+        subprocess.run(command, cwd=sandbox, check=True)
+        check(fixture.is_file() and fixture.read_text() == "applied\n",
+              f"Apple repairs the {damage} patched file despite a valid HEAD and stamp")
+
+    tracked = source / "README.md"
+    original = tracked.read_bytes()
+    tracked.write_bytes(b"altered source")
+    subprocess.run(command, cwd=sandbox, check=True)
+    check(tracked.read_bytes() == original, "Apple repairs tracked files outside the patch list")
+    tracked.chmod(tracked.stat().st_mode ^ 0o111)
+    subprocess.run(command, cwd=sandbox, check=True)
+    check(not tracked.stat().st_mode & 0o111, "Apple checks executable bits in a cached checkout")
+
+    # Unpatched checkouts (including OpenSSL) need a state and HEAD check too.
+    (component / "series.apple").write_text("")
+    subprocess.run(command, cwd=sandbox, check=True)
+    check(not (source / "apple-fixture.txt").exists(), "dropping the last patch refreshes the source")
+    tracked.unlink()
+    subprocess.run(command, cwd=sandbox, check=True)
+    check(tracked.is_file() and tracked.read_bytes() == original, "an unpatched Git pin checks every file")
+    (source / "cached").touch()
+    subprocess.run(command, cwd=sandbox, check=True)
+    check((source / "cached").exists(), "a matching checkout is reused")
+    (source / ".git").rename(sandbox / "missing-git")
+    subprocess.run(command, cwd=sandbox, check=True)
+    check(not (source / "cached").exists(), "a stale checkout cannot pass on its state file alone")
+    override["commit"] = "1" * 40
+    manifest.write_text(json.dumps({"components": {"mpv": pin}}))
+    result = subprocess.run(command, cwd=sandbox, capture_output=True, text=True)
+    check(result.returncode != 0 and "pins " + override["commit"] in result.stderr,
+          "a ref resolving to the wrong commit fails the Apple build")
+    check(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip() == commit,
+          "failed refresh preserves the last verified checkout")
+
+    # Verify extracted files too, independently of the archive hash/stamp.
+    import zipfile
+    archive = sandbox / "prebuilt.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("lib/test.a", b"original")
+    manifest.write_text(json.dumps({"components": {"libdovi": {
+        "kind": "prebuilt", "platforms": ["apple"], "version": "test",
+        "url": str(archive), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+    }}}))
+    wget = sandbox / "wget"
+    wget.write_text('#!/bin/sh\ncp "$3" "$2"\n')
+    wget.chmod(0o755)
+    env = dict(os.environ, PATH=str(sandbox) + os.pathsep + os.environ["PATH"])
+    prebuilt = [*driver, "prebuilt", "libdovi"]
+    subprocess.run(prebuilt, cwd=sandbox, env=env, check=True)
+    binary = sandbox / "dist/libdovi-test/lib/test.a"
+    binary.write_bytes(b"tampered")
+    subprocess.run(prebuilt, cwd=sandbox, env=env, check=True)
+    check(binary.read_bytes() == b"original", "a damaged Apple prebuilt is extracted again")
 
 # 4c. fetch-pinned's archive path. The strip has to leave exactly the source
 # tree the drivers build, and every way of getting that wrong has to fail loudly
@@ -409,15 +527,27 @@ print("fetch-pinned's archive strip accepts the source tree and refuses the rest
 # versions.json says it is.
 run(root, "check")
 # Every real component resolves for every platform to exactly series.common
-# followed by series.<platform>, in order, comments and blank lines dropped.
+# followed by series.<platform> (series.<platform> alone where the platform pins
+# its own source), in order, comments and blank lines dropped.
 # Running `resolve` at the default expect=0 only proves it did not crash:
 # cmd_resolve rejects an unknown platform and nothing else -- a missing series
 # file reads as empty -- so an empty or truncated resolution used to pass here.
+pins = json.loads((root / "versions.json").read_text(encoding="utf-8"))["components"]
+ffmpeg = pins["ffmpeg"]
+android = {**ffmpeg, **ffmpeg.get("overrides", {}).get("android", {})}
+headers = android["androidHeaders"]
+check(headers["url"] == f'{android["url"]}/archive/refs/tags/{android["ref"]}.tar.gz',
+      "Android JNI development headers must use the AAR's FFmpeg tag")
+check(len(headers["sha256"]) == 64 and all(c in "0123456789abcdef" for c in headers["sha256"]),
+      "Android JNI development headers require a SHA-256")
 for component in sorted(p.name for p in (root / "patches").iterdir() if p.is_dir()):
     component_dir = root / "patches" / component
     for platform in ("apple", "android", "linux", "windows"):
+        base = pins.get(component, {})
+        override = (base.get("overrides") or {}).get(platform) or {}
+        own = any(key in override and override[key] != base.get(key) for key in ("commit", "sha256"))
         expected = []
-        for series_name in ("series.common", f"series.{platform}"):
+        for series_name in ([] if own else ["series.common"]) + [f"series.{platform}"]:
             series_file = component_dir / series_name
             if not series_file.is_file():
                 continue
@@ -430,8 +560,8 @@ for component in sorted(p.name for p in (root / "patches").iterdir() if p.is_dir
         resolved = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         check(
             resolved == expected,
-            f"resolve {component} {platform} must return series.common then "
-            f"series.{platform}; got {resolved}, expected {expected}",
+            f"resolve {component} {platform} must return its series; got {resolved}, "
+            f"expected {expected}",
         )
 
 # A component a group's build consumes must declare that group in versions.json;

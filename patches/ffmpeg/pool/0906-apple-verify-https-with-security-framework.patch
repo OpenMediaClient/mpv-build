@@ -1,0 +1,100 @@
+avformat/tls_openssl: evaluate HTTPS server trust with Apple Security
+
+Use the system SSL policy for the requested host and peer chain instead
+of depending on a build-time OpenSSL path on iOS, tvOS or macOS. Keep
+explicit CA bundles and TLS listeners on their original paths.
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -32,6 +32,9 @@
+ #include <openssl/ssl.h>
+ #include <openssl/err.h>
+ #include <openssl/x509v3.h>
++#ifdef __APPLE__
++#include <Security/Security.h>
++#endif
+ 
+ /**
+  * Returns a heap-allocated null-terminated string containing
+@@ -915,6 +918,69 @@
+     return ret;
+ }
+ 
++#ifdef __APPLE__
++/* Carry the server chain from OpenSSL to Security.framework. The SSL
++ * policy checks the requested DNS name or IP as well as server usage.
++ * A caller-supplied CA file continues through OpenSSL's normal verifier. */
++static int append_peer_cert(CFMutableArrayRef chain, X509 *cert)
++{
++    unsigned char *der = NULL;
++    int length = i2d_X509(cert, &der);
++    CFDataRef data = length > 0 ? CFDataCreate(NULL, der, length) : NULL;
++    SecCertificateRef item;
++
++    OPENSSL_free(der);
++    if (!data)
++        return 0;
++    item = SecCertificateCreateWithData(NULL, data);
++    CFRelease(data);
++    if (!item)
++        return 0;
++    CFArrayAppendValue(chain, item);
++    CFRelease(item);
++    return 1;
++}
++
++static int verify_apple_peer(X509_STORE_CTX *ctx, void *opaque)
++{
++    const char *host = opaque;
++    X509 *leaf = X509_STORE_CTX_get0_cert(ctx);
++    STACK_OF(X509) *peers = X509_STORE_CTX_get0_untrusted(ctx);
++    CFMutableArrayRef chain = NULL;
++    CFStringRef name = NULL;
++    SecPolicyRef policy = NULL;
++    SecTrustRef trust = NULL;
++    int ok = 0;
++
++    if (!host || !*host || !leaf)
++        goto done;
++    name = CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8);
++    if (!name || !(policy = SecPolicyCreateSSL(true, name)))
++        goto done;
++    chain = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    if (!chain || !append_peer_cert(chain, leaf))
++        goto done;
++    for (int i = 0; i < sk_X509_num(peers); i++) {
++        X509 *cert = sk_X509_value(peers, i);
++        if (cert != leaf && !append_peer_cert(chain, cert))
++            goto done;
++    }
++    if (SecTrustCreateWithCertificates(chain, policy, &trust) == errSecSuccess)
++        ok = SecTrustEvaluateWithError(trust, NULL);
++done:
++    if (trust)
++        CFRelease(trust);
++    if (chain)
++        CFRelease(chain);
++    if (policy)
++        CFRelease(policy);
++    if (name)
++        CFRelease(name);
++    X509_STORE_CTX_set_error(ctx, ok ? X509_V_OK : X509_V_ERR_CERT_REJECTED);
++    return ok;
++}
++#endif
++
+ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+ {
+     TLSContext *p = h->priv_data;
+@@ -944,6 +1010,10 @@
+ 
+     if (c->verify)
+         SSL_CTX_set_verify(p->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
++#ifdef __APPLE__
++    if (c->verify && !c->listen && !c->ca_file)
++        SSL_CTX_set_cert_verify_callback(p->ctx, verify_apple_peer, c->host);
++#endif
+     p->ssl = SSL_new(p->ctx);
+     if (!p->ssl) {
+         av_log(h, AV_LOG_ERROR, "%s\n", openssl_get_error(p));

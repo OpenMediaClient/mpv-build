@@ -3,9 +3,11 @@ set -euo pipefail
 
 # Linux libmpv build driver.
 #
-# Builds the bundled libmpv.so for the linux platform group: dav1d, ffmpeg,
-# shaderc and libplacebo static into an install prefix (with nv-codec-headers'
-# header-only ffnvcodec feeding ffmpeg), our patched libass static on top,
+# Builds the bundled libmpv.so for the linux platform group: dav1d, libxml2,
+# ffmpeg, shaderc and libplacebo static into an install prefix (with
+# nv-codec-headers' header-only ffnvcodec feeding ffmpeg), our patched libass
+# static on top, uchardet static as well, the libwayland mpv's pin needs above
+# the container's,
 # then mpv as a shared libmpv linked against all of them, and copies each
 # one's licence texts into <prefix>/licenses/<component>/.
 # Every pin comes from the repo-root versions.json with `overrides.linux`
@@ -81,6 +83,19 @@ NV_CODEC_HEADERS_VERSION nv-codec-headers version
 NV_CODEC_HEADERS_URL nv-codec-headers url
 NV_CODEC_HEADERS_REF nv-codec-headers ref
 NV_CODEC_HEADERS_COMMIT nv-codec-headers commit
+WAYLAND_VERSION wayland version
+WAYLAND_URL wayland url
+WAYLAND_REF wayland ref
+WAYLAND_COMMIT wayland commit
+LIBXML2_VERSION libxml2 version
+LIBXML2_URL libxml2 url
+LIBXML2_MIRROR libxml2 mirror optional
+LIBXML2_REF libxml2 ref
+LIBXML2_COMMIT libxml2 commit
+UCHARDET_VERSION uchardet version
+UCHARDET_URL uchardet url
+UCHARDET_REF uchardet ref
+UCHARDET_COMMIT uchardet commit
 """.strip().splitlines()
 
 with open(sys.argv[1], encoding="utf-8") as source:
@@ -117,7 +132,8 @@ PY
   done <<< "$dump"
 }
 
-resolve_pins dav1d:git nv-codec-headers:git ffmpeg:git shaderc:git libplacebo:git libass:git mpv:git
+resolve_pins dav1d:git nv-codec-headers:git ffmpeg:git shaderc:git libplacebo:git libass:git \
+  wayland:git libxml2:git uchardet:git mpv:git
 
 checkout_verified_ref() {
   local url="$1"
@@ -144,7 +160,15 @@ checkout_verified_ref() {
   rm -rf "$destination"
   for source in "$url" ${mirror:+"$mirror"}; do
     for attempt in 1 2 3; do
-      if git clone --quiet --depth 1 --branch "$ref" --no-checkout \
+      # A ref that is a commit (an upstream commit no tag names) is fetched
+      # by itself; any other ref is a tag or branch to clone.
+      if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+        if git init --quiet "$destination" &&
+          git -C "$destination" fetch --quiet --depth 1 "$source" "$ref" &&
+          git -C "$destination" update-ref --no-deref HEAD FETCH_HEAD; then
+          break 2
+        fi
+      elif git clone --quiet --depth 1 --branch "$ref" --no-checkout \
         "$source" "$destination"; then
         break 2
       fi
@@ -268,7 +292,31 @@ main() {
   make PREFIX="$prefix" install
   finish_step nv-codec-headers
 
-  # ─── Step 3: ffmpeg (static libraries) ─────────────────────────────────────
+  # ─── Step 3: libxml2 (static library) ──────────────────────────────────────
+  # ffmpeg's MPEG-DASH demuxer reads the manifest with it, and configure leaves
+  # that demuxer out without it. Static: distributions ship libxml2 under two
+  # sonames (.so.2 and .so.16), so no build could link both. Only the parser and
+  # the tree, which is all the demuxer uses; with threads, as several players
+  # read manifests at once.
+  echo "==> Building libxml2 $LIBXML2_VERSION (static)..."
+  checkout_verified_ref \
+    "$LIBXML2_URL" "$LIBXML2_REF" "$LIBXML2_COMMIT" \
+    "$srcdir/libxml2-${LIBXML2_VERSION}" "$LIBXML2_MIRROR"
+  apply_patch_series libxml2 "$srcdir/libxml2-${LIBXML2_VERSION}"
+  cd "libxml2-${LIBXML2_VERSION}"
+
+  meson setup build \
+    --prefix="$prefix" \
+    --buildtype=release \
+    --default-library=static \
+    -Dminimum=true \
+    -Dthreads=enabled
+
+  ninja -C build -j"$jobs"
+  ninja -C build install
+  finish_step libxml2
+
+  # ─── Step 4: ffmpeg (static libraries) ─────────────────────────────────────
   # vaapi, ffnvcodec and nvdec are all autodetected, and each one missing still
   # configures, builds and plays - on the CPU. Enabling them explicitly turns a
   # missing header into a configure failure instead.
@@ -294,6 +342,8 @@ main() {
   # of the file. mpv deinterlaces VAAPI frames with its own vavpp and moves
   # frames between GPU and CPU with its own hwupload/hwdownload, so no other
   # VAAPI filter is needed.
+  #
+  # What no platform's FFmpeg carries, and why, is in ffmpeg-deny.txt.
   echo "==> Building ffmpeg $FFMPEG_VERSION (static, decoders and image encoders)..."
   checkout_verified_ref \
     "$FFMPEG_URL" "$FFMPEG_REF" "$FFMPEG_COMMIT" \
@@ -301,6 +351,9 @@ main() {
   apply_patch_series ffmpeg "$srcdir/ffmpeg-${FFMPEG_VERSION}"
   cd "ffmpeg-${FFMPEG_VERSION}"
 
+  local deny
+  deny="$(sed -n 's/^[a-z]/--disable-&/p' "$REPO_ROOT/platforms/ffmpeg-deny.txt")"
+  # shellcheck disable=SC2086 # one option per line
   ./configure \
     --prefix="$prefix" \
     --enable-gpl \
@@ -314,25 +367,26 @@ main() {
     --enable-encoder=mjpeg,png \
     --disable-muxers \
     --enable-muxer=spdif \
-    --disable-devices \
     --disable-bsfs \
     --enable-bsf=aac_adtstoasc,av1_metadata,extract_extradata,h264_metadata,h264_mp4toannexb,hevc_metadata,hevc_mp4toannexb,vp9_metadata \
     --disable-filters \
-    --enable-filter=acompressor,aformat,aresample,bwdif,decimate,equalizer,fieldmatch,format,loudnorm,null,scale,scale_vaapi \
+    --enable-filter=acompressor,aeval,aformat,aresample,bwdif,decimate,equalizer,fieldmatch,format,fps,loudnorm,null,scale,scale_vaapi \
     --enable-gnutls \
     --enable-vaapi \
     --enable-ffnvcodec \
     --enable-nvdec \
     --enable-libdav1d \
+    --enable-libxml2 \
     --disable-vdpau \
     --enable-debug=1 \
-    --disable-stripping
+    --disable-stripping \
+    $deny
 
   make -j"$jobs"
   make install
   finish_step ffmpeg
 
-  # ─── Step 4: shaderc (static library) ───────────────────────────────────────
+  # ─── Step 5: shaderc (static library) ───────────────────────────────────────
   echo "==> Building shaderc $SHADERC_VERSION (static)..."
   checkout_verified_ref \
     "$SHADERC_URL" "$SHADERC_REF" "$SHADERC_COMMIT" \
@@ -354,7 +408,7 @@ main() {
   cmake --install build
   finish_step shaderc
 
-  # ─── Step 5: libplacebo (static library) ───────────────────────────────────
+  # ─── Step 6: libplacebo (static library) ───────────────────────────────────
   echo "==> Building libplacebo $LIBPLACEBO_VERSION (static)..."
   checkout_verified_ref \
     "$LIBPLACEBO_URL" "$LIBPLACEBO_REF" "$LIBPLACEBO_COMMIT" \
@@ -375,14 +429,14 @@ main() {
   ninja -C build install
   finish_step libplacebo
 
-  # ─── Step 6: libass (static library, our fork) ─────────────────────────────
+  # ─── Step 7: libass (static library, our fork) ─────────────────────────────
   # mpv would happily take the distro's libass, but the whole point of the
   # fork pin is that every platform renders subtitles with the same patched
   # libass. Built static for the same reason dav1d is: a shared fork of a
   # library the host also ships would have to travel in the bundle and shadow
   # the system one, which is exactly the coupling the rest of the plan avoids.
   # freetype, fribidi, harfbuzz and fontconfig stay host (container) deps:
-  # the pinned toolchain container carries versions above libass 0.18.3's
+  # the pinned toolchain container carries versions above libass's
   # minima, they are unpatched upstream libraries, and mpv links them from the
   # host either way (see toolchain/linux.txt).
   echo "==> Building libass $LIBASS_VERSION (static, patched fork)..."
@@ -396,18 +450,68 @@ main() {
   # --enable-fontconfig rather than the autodetected default, for the same
   # reason mpv's features are pinned below: without fontconfig libass still
   # builds, mpv still links it, and system fonts silently stop resolving.
+  # --enable-pthreads likewise: without threads it renders on one, silently.
   ./configure \
     --prefix="$prefix" \
     --enable-static \
     --disable-shared \
     --with-pic \
-    --enable-fontconfig
+    --enable-fontconfig \
+    --enable-pthreads
 
   make -j"$jobs"
   make install
   finish_step libass
 
-  # ─── Step 7: mpv (shared libmpv) ───────────────────────────────────────────
+  # ─── Step 8: wayland (headers, scanner) ────────────────────────────────────
+  # mpv's pin requires wayland-client, wayland-cursor and wayland-scanner
+  # >= 1.23, above what the pinned container ships (noble: 1.22). It installs
+  # into the prefix, whose pkg-config files come first and whose
+  # wayland-scanner mpv's meson finds first on PATH. libwayland stays shared:
+  # libmpv links libwayland-client.so.0 and libwayland-cursor.so.0 by soname
+  # and uses the host's at run time, the one copy libva and libEGL share the
+  # embedder's wl_display through; the tarball ships neither.
+  echo "==> Installing wayland $WAYLAND_VERSION (headers, scanner)..."
+  checkout_verified_ref \
+    "$WAYLAND_URL" "$WAYLAND_REF" "$WAYLAND_COMMIT" \
+    "$srcdir/wayland-${WAYLAND_VERSION}"
+  apply_patch_series wayland "$srcdir/wayland-${WAYLAND_VERSION}"
+  cd "wayland-${WAYLAND_VERSION}"
+
+  meson setup build \
+    --prefix="$prefix" \
+    -Dtests=false \
+    -Ddocumentation=false \
+    -Ddtd_validation=false
+
+  ninja -C build -j"$jobs"
+  ninja -C build install
+  finish_step wayland
+
+  # ─── Step 9: uchardet (static library) ─────────────────────────────────────
+  # mpv tells the encoding of a text subtitle that isn't UTF-8 with it and has
+  # glibc's iconv convert it; without it such a file shows as Latin-1. Static,
+  # as few hosts have it.
+  echo "==> Building uchardet $UCHARDET_VERSION (static)..."
+  checkout_verified_ref \
+    "$UCHARDET_URL" "$UCHARDET_REF" "$UCHARDET_COMMIT" \
+    "$srcdir/uchardet-${UCHARDET_VERSION}"
+  apply_patch_series uchardet "$srcdir/uchardet-${UCHARDET_VERSION}"
+  cd "uchardet-${UCHARDET_VERSION}"
+
+  cmake -S . -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_BINARY=OFF
+
+  cmake --build build -j"$jobs"
+  cmake --install build
+  finish_step uchardet
+
+  # ─── Step 10: mpv (shared libmpv) ──────────────────────────────────────────
   echo "==> Building mpv $MPV_VERSION (shared libmpv only)..."
   checkout_verified_ref \
     "$MPV_URL" "$MPV_REF" "$MPV_COMMIT" \
@@ -433,13 +537,20 @@ main() {
   # nvdec/nvdec-copy hwdecs, which libva cannot serve there without a
   # third-party VA driver, and the CUDA GL interop that takes nvdec zero-copy
   # through any GL context, EGL or not.
-  meson setup build \
+  #
+  # --exclude-libs: libmpv.so would export the static libxml2's symbols, and
+  # GTK or librsvg in the same process bind to whichever libxml2 comes first,
+  # the system's or this one, which has another ABI. uchardet likewise.
+  PATH="$prefix/bin:$PATH" meson setup build \
     --prefix="$prefix" \
+    -Dc_link_args=-Wl,--exclude-libs,libxml2.a:libuchardet.a \
     -Dlibmpv=true \
     -Dcplayer=false \
     -Dbuild-date=false \
     -Dlua=enabled \
     -Djavascript=enabled \
+    -Diconv=enabled \
+    -Duchardet=enabled \
     -Dcplugins=disabled \
     -Dmanpage-build=disabled \
     -Djack=disabled \
@@ -458,7 +569,9 @@ main() {
     -Dpipewire=enabled \
     -Dvdpau=disabled \
     -Dwayland=enabled \
-    -Dx11=disabled
+    -Dx11=disabled \
+    -Dlibcurl=disabled \
+    -Dsubrandr=disabled
 
   ninja -C build -j"$jobs"
   ninja -C build install
@@ -466,7 +579,8 @@ main() {
 
   # ─── Licence texts ─────────────────────────────────────────────────────────
   # Every source above is linked into libmpv.so (nv-codec-headers' loader is
-  # compiled in from its headers), so their licence texts go into the prefix
+  # compiled in from its headers, and libwayland's inline functions from its
+  # headers), so their licence texts go into the prefix
   # for package.sh to ship; a component without one fails here.
   python3 "$REPO_ROOT/scripts/licenses.py" collect "$prefix/licenses" \
     "dav1d=$srcdir/dav1d-v${DAV1D_VERSION}" \
@@ -475,6 +589,9 @@ main() {
     "shaderc=$srcdir/shaderc-v${SHADERC_VERSION}" \
     "libplacebo=$srcdir/libplacebo-v${LIBPLACEBO_VERSION}" \
     "libass=$srcdir/libass-${LIBASS_VERSION}" \
+    "wayland=$srcdir/wayland-${WAYLAND_VERSION}" \
+    "libxml2=$srcdir/libxml2-${LIBXML2_VERSION}" \
+    "uchardet=$srcdir/uchardet-${UCHARDET_VERSION}" \
     "mpv=$srcdir/mpv-${MPV_VERSION}"
   finish_step "licence texts"
   echo "==> libmpv build complete. Output in $prefix"

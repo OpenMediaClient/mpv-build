@@ -9,7 +9,6 @@
 0005-videotoolbox-tag-dolby-vision-hdr.patch
 0008-videotoolbox-set-sample-size.patch
 0009-videotoolbox-forward-dolby-vision-rpus.patch
-0011-securetransport-disable-pem-import-for-catalyst.patch
 0013-videotoolbox-never-signal-dolby-vision-metadata-compression.patch
 0014-videotoolbox-fall-back-to-plain-hevc-session.patch
 0016-videotoolbox-forward-hevc-prefix-seis.patch
@@ -22,3 +21,5 @@
 # The NAL unescape scan, VideoToolbox's largest FFmpeg leaf at high bitrates;
 # builds without NEON or fast 64-bit loads keep the original scan.
 0041-h2645-find-escapes-and-start-codes-a-zero-pair-at-a-time.patch
+0904-apple-request-metal-compatible-buffers.patch
+0906-apple-verify-https-with-security-framework.patch

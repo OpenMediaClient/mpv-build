@@ -2,11 +2,10 @@
 
 The apple group publishes one XCFramework zip per library, and the per-platform
 thin zips `make build use-prebuilt` restores, to the release of the publish run
-that built them (`binaries-<first 12 hex of the commit>`; those published
-before per-run releases stay in
-[`binaries-apple`](https://github.com/edde746/mpv-build/releases/tag/binaries-apple)).
-`Package.swift` is rendered from the `platforms.apple` section of
-`artifacts.json` and exposes them as the `MPVKit` product. The build driver is
+that built them (`binaries-<first 12 hex of the commit>`).
+`Package.swift` combines the `platforms.apple` section of `artifacts.json`
+with the prebuilt XCFramework pins in `versions.json`. It exposes these
+frameworks as the `MPVKit` product. The build driver is
 the SwiftPM package in `Sources/BuildScripts/` (`make build`); the publish job
 merges the per-platform legs with `scripts/merge_xcframeworks.py`.
 
@@ -16,6 +15,49 @@ of everything built here, ship as the `_MPVKit` target's resources
 (`Sources/_MPVKit/licenses/`), which Xcode embeds in every app as
 `MPVKit__MPVKit.bundle/licenses/`; see
 [Licence texts](../README.md#licence-texts).
+
+## Updating dependencies
+
+`scripts/apple_sources.py` resolves Apple overrides and prepares the
+versioned source directories in `dist/`. The build verifies Git commits
+and refreshes the checkout when its pin or patch series changes.
+The cache checks all tracked Git files and patch targets, including
+deletions, symlinks and executable bits. Untracked build products do
+not invalidate a checkout. Extracted third-party archives are checked
+in full.
+`make build use-prebuilt` checks the recorded keys before restoring binaries.
+A changed dependency rebuilds its consumers even when omitted from `libs=`.
+Each self-built platform ZIP has its own SHA-256 in `artifacts.json`.
+The driver checks cached downloads, extracts each platform separately,
+and validates libraries, headers and pkg-config data before replacing
+the installed tree. Older entries without a digest trigger a source build.
+
+For a prebuilt dependency, record the build archive and the matching
+`swiftpm.name` and `swiftpm.checksum` from the same release. The checksum
+is for the XCFramework zip. Keep the published `Package.swift` unchanged
+until all affected libraries have been recorded. The publisher renders
+and verifies the complete package together.
+
+## Playback defaults
+
+Verified HTTPS streams use the Apple system trust policy for the requested
+host. An explicit `tls-ca-file` selects OpenSSL verification against that
+bundle instead. The MPVKit target links Security and CoreFoundation.
+
+On iOS, `avfoundation-queue-slack-ms=1` lets the video output enqueue
+timestamped frames on a nearby playback wakeup. `coalesce-updates=yes`
+lets the core refresh the cache and OSD on those wakeups during playback.
+An embedder can override both before initialization. Other Apple targets
+retain their existing timing defaults.
+
+The old `avfoundation-composite-osd=no` remains valid for clients that
+disabled Core Image composition. Only `no` is supported. Picture in picture
+uses the separate `avfoundation-pip-composite-osd` option.
+
+A display host can read `current-tracks/video/dolby-vision-compatibility-id`
+alongside `dolby-vision-profile`. Profile 8 with ID 2 has an SDR base layer.
+The property is unavailable for tracks without a Dolby Vision configuration.
+The host still chooses the display mode.
 
 ## Testing a local build in the Demo apps
 
@@ -62,7 +104,8 @@ together. Three things outside libmpv decide whether it stays there:
   42 ms the first time in a process and about 26 ms after the last output
   deactivated it, during which nothing else of the file starts. The first
   video frame no longer waits for that (patch 0046), the start of playback
-  does.
+  does, unless the frame itself waits for the network: then the output
+  opens meanwhile.
 - **Do not hold the main thread.** `vo=avfoundation` reads and changes the
   display layer on the main thread and waits for it: once when the VO is
   created (patch 0047; seven times before it) and once for each change of the
@@ -75,6 +118,25 @@ together. Three things outside libmpv decide whether it stays there:
   Cues and Tags at the end: three connections before the first frame against
   one for a file with only the Cues there, 220 ms against 90 ms with 50 ms
   per response. An MP4 with its `moov` at the end pays the same.
+
+## The display layer's clock
+
+vo_avfoundation sets the display layer's `controlTimebase` and stamps samples
+on it. Its time is not the playback position:
+
+- With `avfoundation-presentation=media` (the default on iOS and macOS) it
+  runs at the playback speed, but stamps never go back (patch 0050): after a
+  seek back, or in the next file, the clock runs on from the latest stamp
+  before it. It drops to 0 while a seek or a new file waits for its first
+  frame.
+- With `avfoundation-presentation=host` (the tvOS default) it follows
+  mpv’s monotonic clock.
+
+A host that hands AVKit a time range on this clock
+(`pictureInPictureControllerTimeRangeForPlayback`) starts it at the clock's
+time less mpv's `time-pos`, never at zero, and calls
+`invalidatePlaybackState()` when the two drift apart: after a seek, at a
+speed other than 1 or after a stall.
 
 ## AVPlayer passthrough output
 

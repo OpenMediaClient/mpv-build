@@ -1,0 +1,94 @@
+avformat/http: enforce the outage deadline across both reconnect loops
+
+0084 checks elapsed whole seconds before selecting a wait. A server can
+therefore extend the outage by an entire Retry-After. Bound the actual
+interruptible sleep and recheck the deadline before trying again.
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -422,14 +422,28 @@
+     return s->reconnect_delay_cap ? FFMIN(delay, s->reconnect_delay_cap) : delay;
+ }
+ 
+-/* Whether an outage used up reconnect_delay_total_max: with the waits so far,
+- * or, as capped waits allow many attempts that each take time as well, with
+- * all the time since it began. */
+-static int reconnect_budget_spent(HTTPContext *s, int waited, int64_t outage_start)
+-{
+-    int64_t spent = s->reconnect_delay_cap
+-                  ? (av_gettime_relative() - outage_start) / 1000000 : waited;
+-    return spent > s->reconnect_delay_total_max;
++/* Both the inner open and the outer read retry the same outage. Select the
++ * wait after Retry-After, and never issue a request early to fit a deadline.
++ * Without a cap FFmpeg still accounts for completed sleeps only. */
++static int wait_for_reconnect(URLContext *h, int delay, int64_t outage_start, int exhausted)
++{
++    HTTPContext *s = h->priv_data;
++    int64_t wait = delay * 1000000LL;
++    int64_t deadline = outage_start + s->reconnect_delay_total_max * 1000000LL;
++    int ret;
++
++    if (s->reconnect_delay_cap) {
++        int64_t remaining = deadline - av_gettime_relative();
++        if (remaining <= 0)
++            return exhausted;
++        wait = FFMIN(wait, remaining);
++    }
++    ret = ff_network_sleep_interruptible(wait, &h->interrupt_callback);
++    if (ret != AVERROR(ETIMEDOUT))
++        return ret;
++    if (s->reconnect_delay_cap && av_gettime_relative() >= deadline)
++        return exhausted;
++    return 0;
+ }
+ 
+ static char *redirect_cache_get(HTTPContext *s)
+@@ -557,22 +571,22 @@
+              !av_match_list("416", s->reconnect_on_http_error, ',')) ||
+             reconnect_delay > s->reconnect_delay_max ||
+             (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+-            reconnect_budget_spent(s, reconnect_delay_total, outage_start))
++            (!s->reconnect_delay_cap && reconnect_delay_total > s->reconnect_delay_total_max))
+             goto fail;
+ 
+         /* Both fields here are in seconds. */
+         if (s->respect_retry_after && s->retry_after > 0) {
++            if (s->retry_after > s->reconnect_delay_max)
++                goto fail;
+             reconnect_delay = s->retry_after;
+-            if (reconnect_delay > s->reconnect_delay_max)
+-                goto fail;
+             s->retry_after = 0;
+             s->nb_retries++;
+         }
+ 
+         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s).\n",
+                s->willclose ? "reconnect" : "retry", off, reconnect_delay);
+-        ret = ff_network_sleep_interruptible(1000U * 1000 * reconnect_delay, &h->interrupt_callback);
+-        if (ret != AVERROR(ETIMEDOUT))
++        ret = wait_for_reconnect(h, reconnect_delay, outage_start, ret);
++        if (ret < 0)
+             goto fail;
+         reconnect_delay_total += reconnect_delay;
+         reconnect_delay = next_reconnect_delay(s, reconnect_delay);
+@@ -2328,7 +2342,7 @@
+         }
+ 
+         if (reconnect_delay > s->reconnect_delay_max || (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+-            reconnect_budget_spent(s, reconnect_delay_total, outage_start))
++            (!s->reconnect_delay_cap && reconnect_delay_total > s->reconnect_delay_total_max))
+             return AVERROR(EIO);
+ 
+         /* set by a reply to the last attempt that http_open_cnx() did not
+@@ -2342,8 +2356,8 @@
+ 
+         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s), error=%s.\n", s->willclose ? "reconnect" : "retry",
+                s->off, reconnect_delay, av_err2str(read_ret));
+-        err = ff_network_sleep_interruptible(1000U*1000*reconnect_delay, &h->interrupt_callback);
+-        if (err != AVERROR(ETIMEDOUT))
++        err = wait_for_reconnect(h, reconnect_delay, outage_start, AVERROR(EIO));
++        if (err < 0)
+             return err;
+         reconnect_delay_total += reconnect_delay;
+         reconnect_delay = next_reconnect_delay(s, reconnect_delay);

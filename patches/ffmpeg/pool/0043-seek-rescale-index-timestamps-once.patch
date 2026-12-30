@@ -1,0 +1,111 @@
+Subject: [PATCH] avformat/seek: rescale index timestamps once
+
+ff_configure_buffers_for_index() runs near the end of mov_read_header()
+unless the input is a file, pipe or cache URL. For each ordered pair of
+streams it walks the two indexes side by side, to size the AVIO buffer and
+the short seek threshold for their interleaving, and rescales both
+timestamps to AV_TIME_BASE on every comparison: up to 3 * (nb_streams - 1)
+av_rescale_q() calls per index entry, each one or more 64-bit divisions for
+a MOV time base.
+
+An iTunes WEB-DL of a film has one video, six E-AC-3 and 39 mov_text
+tracks: 46 streams, 1.45M index entries in 1h45. A 32-bit ARM build makes
+each division a library call, and the function then takes 51 s on a
+Cortex-A55, reading nothing and logging nothing. Plezy gives up on an open
+that makes no progress for 30 s, which is how such a file failed on a Sony
+Bravia (edde746/plezy discussion 3237: its log stops inside the demuxer
+open for every remux of the file).
+
+Rescale each timestamp once, into a scratch array, and leave the walk as it
+is. The array takes 8 bytes per index entry, a third of the index itself,
+and is freed before returning; without memory for it the buffer and the
+threshold stay as they were.
+
+Time in the function (armeabi-v7a, NDK r29, Cortex-A55 of a Snapdragon 888):
+
+                                      before    after
+  1 video, 6 audio, 39 subtitles      50.7 s    3.2 s
+  1 video, 6 audio, 14 subtitles      21.4 s    1.6 s
+  1 video, 1 audio, 1 subtitle        0.54 s    0.12 s
+
+buffer_size and short_seek_threshold come out the same: checked against the
+function as upstream has it on 300k generated indexes (up to 11 streams, any
+of them empty, sorted and unsorted, mixed time bases, sizes and distances on
+both sides of the 8 MiB cut) under ASan and UBSan.
+
+Not upstream: master has the n8.0.4 function unchanged. Drop this once the
+pin rescales once.
+
+diff --git a/libavformat/seek.c b/libavformat/seek.c
+index 31e3e6d..bc88ca0 100644
+--- a/libavformat/seek.c
++++ b/libavformat/seek.c
+@@ -179,6 +179,8 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+     //We could use URLProtocol flags here but as many user applications do not use URLProtocols this would be unreliable
+     const char *proto = avio_find_protocol_name(s->url);
+     FFIOContext *ctx;
++    size_t nb_entries = 0;
++    int64_t *ts, *ts1;
+ 
+     av_assert0(time_tolerance >= 0);
+ 
+@@ -192,26 +194,43 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+     if (proto && !(strcmp(proto, "file") && strcmp(proto, "pipe") && strcmp(proto, "cache")))
+         return;
+ 
++    /* The loops below compare each index entry with those of every other
++     * stream. A MOV timestamp takes a 64-bit division or more to rescale,
++     * library calls on 32-bit targets, so do that once per entry. */
++    for (unsigned i = 0; i < s->nb_streams; i++)
++        nb_entries += ffstream(s->streams[i])->nb_index_entries;
++    ts1 = ts = av_malloc_array(nb_entries, sizeof(*ts));
++    if (!ts)
++        return;
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        const AVStream *const st  = s->streams[i];
++        const FFStream *const sti = cffstream(st);
++        for (int j = 0; j < sti->nb_index_entries; j++)
++            *ts1++ = av_rescale_q(sti->index_entries[j].timestamp, st->time_base, AV_TIME_BASE_Q);
++    }
++
++    ts1 = ts;
+     for (unsigned ist1 = 0; ist1 < s->nb_streams; ist1++) {
+-        AVStream *const st1  = s->streams[ist1];
+-        FFStream *const sti1 = ffstream(st1);
++        FFStream *const sti1 = ffstream(s->streams[ist1]);
++        const int64_t *ts_next = ts;
+         for (unsigned ist2 = 0; ist2 < s->nb_streams; ist2++) {
+-            AVStream *const st2  = s->streams[ist2];
+-            FFStream *const sti2 = ffstream(st2);
++            FFStream *const sti2 = ffstream(s->streams[ist2]);
++            const int64_t *const ts2 = ts_next;
+ 
++            ts_next += sti2->nb_index_entries;
+             if (ist1 == ist2)
+                 continue;
+ 
+             for (int i1 = 0, i2 = 0; i1 < sti1->nb_index_entries; i1++) {
+                 const AVIndexEntry *const e1 = &sti1->index_entries[i1];
+-                int64_t e1_pts = av_rescale_q(e1->timestamp, st1->time_base, AV_TIME_BASE_Q);
++                int64_t e1_pts = ts1[i1];
+ 
+                 if (e1->size < (1 << 23))
+                     skip = FFMAX(skip, e1->size);
+ 
+                 for (; i2 < sti2->nb_index_entries; i2++) {
+                     const AVIndexEntry *const e2 = &sti2->index_entries[i2];
+-                    int64_t e2_pts = av_rescale_q(e2->timestamp, st2->time_base, AV_TIME_BASE_Q);
++                    int64_t e2_pts = ts2[i2];
+                     int64_t cur_delta;
+                     if (e2_pts < e1_pts || e2_pts - (uint64_t)e1_pts < time_tolerance)
+                         continue;
+@@ -222,7 +241,9 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+                 }
+             }
+         }
++        ts1 += sti1->nb_index_entries;
+     }
++    av_free(ts);
+ 
+     pos_delta *= 2;
+     ctx = ffiocontext(s->pb);
