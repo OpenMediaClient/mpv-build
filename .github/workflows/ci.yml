@@ -277,7 +277,7 @@ jobs:
     # The harnesses compile Objective-C and Swift against Apple's frameworks.
     permissions:
       contents: read
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -331,7 +331,7 @@ jobs:
     if: github.event_name != 'pull_request'
     permissions:
       contents: write
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 

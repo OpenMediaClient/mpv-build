@@ -67,7 +67,7 @@ jobs:
     # test_avf_timebase_servo.c uses M_PI under -std=c11, which glibc hides in
     # strict ISO mode (gcc 13 on ubuntu-24.04: "'M_PI' undeclared"), while
     # Apple libc exposes it. Keep them on the compiler they are written for.
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -420,7 +420,7 @@ jobs:
     if: contains(needs.plan.outputs.stale_groups, ',apple,')
     permissions:
       contents: read
-    runs-on: xcode-27
+    runs-on: macos-26
     strategy:
       fail-fast: false
       matrix:
@@ -520,7 +520,7 @@ jobs:
     needs: [plan, build-apple, release]
     permissions:
       contents: write
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
